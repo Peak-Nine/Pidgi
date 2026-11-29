@@ -1061,6 +1061,78 @@ export function notionProperties(
   return props;
 }
 
+/** Notion property types, by property name, as read live from a board's schema. */
+export type BoardSchema = Record<string, string>;
+
+/** Column names that likely hold a task's context, best first. */
+const CONTEXT_NAMES = /detail|brief|text|description|context|note|omschrijving|info/i;
+
+/**
+ * The board's fields, checked against its live Notion schema. Someone can rename or delete a
+ * column in Notion at any time (on 29 Nov 2026 Laura renamed "Text" to "Details: Briefing /
+ * Format" and every new task failed with "Text is not a property that exists"). So:
+ *  - the context column: when it is gone, use another free text column that looks like it
+ *    (name with "details", "brief", ...); else drop it and the context goes in the page body;
+ *  - every other optional column that is gone is left out, with a note.
+ * The title column is never dropped (Notion needs one): when it was renamed, the schema's title is used.
+ * An empty schema (could not be read) changes nothing.
+ */
+export function fitFieldsToSchema(board: TaskBoard, schema: BoardSchema): { board: TaskBoard; notes: string[] } {
+  const names = Object.keys(schema);
+  // A real schema always has exactly one title column; without one it is incomplete
+  // (could not be read, or a partial answer), and then nothing is changed.
+  if (!names.some((n) => schema[n] === "title")) return { board, notes: [] };
+  const f: any = { ...board.fields };
+  const notes: string[] = [];
+  const has = (prop: string | undefined, types: string[]) => !!prop && types.includes(schema[prop]);
+
+  if (!has(f.title, ["title"])) {
+    const t = names.find((n) => schema[n] === "title");
+    if (t) f.title = t;
+  }
+
+  const used = new Set<string>(
+    [f.title, f.deadline, f.endDate, f.url, f.project, f.requester, f.assignee, f.resources, f.status?.prop, f.tag?.prop].filter(Boolean)
+  );
+  if (f.text && !has(f.text, ["rich_text"])) {
+    const old = f.text;
+    const alt = names.filter((n) => schema[n] === "rich_text" && !used.has(n) && CONTEXT_NAMES.test(n))[0];
+    if (alt) {
+      f.text = alt;
+      notes.push(`${board.label} has no “${old}” column any more, so I put the context in “${alt}”.`);
+    } else {
+      delete f.text;
+      notes.push(`${board.label} has no “${old}” column any more, so I put the context in the page itself.`);
+    }
+  }
+  if (f.resources && !has(f.resources, ["rich_text"])) {
+    notes.push(`${board.label} has no “${f.resources}” column any more, so the links are in the page itself.`);
+    delete f.resources;
+  }
+  const optional: [string, string[]][] = [
+    ["deadline", ["date"]],
+    ["endDate", ["date"]],
+    ["url", ["url"]],
+    ["project", ["select", "multi_select"]],
+    ["requester", ["people"]],
+    ["assignee", ["people"]],
+  ];
+  for (const [key, types] of optional) {
+    if (f[key] && !has(f[key], types)) {
+      notes.push(`${board.label} has no “${f[key]}” column any more, so I left it out.`);
+      delete f[key];
+    }
+  }
+  if (f.status && !has(f.status.prop, ["select", "status"])) {
+    notes.push(`${board.label} has no “${f.status.prop}” column any more, so I left the status out.`);
+    delete f.status;
+  } else if (f.status && schema[f.status.prop] !== f.status.type) {
+    f.status = { ...f.status, type: schema[f.status.prop] };
+  }
+  if (f.tag && !has(f.tag.prop, ["multi_select"])) delete f.tag;
+  return { board: { ...board, fields: f }, notes };
+}
+
 /** A source link that points to Notion (a meeting recording) rather than Slack. */
 export function isNotionUrl(url: string): boolean {
   return /^https?:\/\/([a-z0-9-]+\.)?notion\.(so|com|site)\//i.test(String(url || ""));

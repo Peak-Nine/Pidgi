@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   DEFAULT_BOARDS,
+  fitFieldsToSchema,
   DEFAULT_TEAM,
   applyFieldState,
   boardsFor,
@@ -486,5 +487,46 @@ describe("board config", () => {
   });
   it("falls back to the defaults on bad JSON", () => {
     expect(loadBoards({ TASK_BOARDS: "{oops" })).toBe(DEFAULT_BOARDS);
+  });
+});
+
+describe("fitFieldsToSchema (columns renamed in Notion)", () => {
+  const laura = DEFAULT_BOARDS.find((b) => b.key === "laura")!;
+  // Laura's Backlog as it stood on 29 Nov 2026, after "Text" became "Details: Briefing / Format".
+  const schema = {
+    Title: "title",
+    "Details: Briefing / Format": "rich_text",
+    Deadline: "date",
+    Status: "select",
+    Project: "select",
+    Owner: "people",
+    Resources: "rich_text",
+  };
+
+  it("moves the context to the renamed details column and keeps the rest", () => {
+    const { board, notes } = fitFieldsToSchema(laura, schema);
+    expect(board.fields.text).toBe("Details: Briefing / Format");
+    expect(board.fields.resources).toBe("Resources");
+    expect(board.fields.deadline).toBe("Deadline");
+    expect(notes.join(" ")).toMatch(/Details: Briefing \/ Format/);
+    const props = notionProperties(board, { title: "T", context: "C", deadline: null, project: null, urls: [], source: null, requesterNotionId: null, assigneeNotionId: null });
+    expect(Object.keys(props)).not.toContain("Text");
+    expect(props["Details: Briefing / Format"]).toBeTruthy();
+  });
+
+  it("puts the context in the page body when no text column looks right", () => {
+    const { board } = fitFieldsToSchema(laura, { Title: "title", Deadline: "date", Resources: "rich_text" });
+    expect(board.fields.text).toBeUndefined();
+    expect(board.fields.project).toBeUndefined();
+    expect(board.fields.status).toBeUndefined();
+    const body = JSON.stringify(notionChildren(board, { context: "the context", urls: [], requesterName: "Niels", today: "2026-11-29", source: null, deadlineQuote: null }));
+    expect(body).toContain("the context");
+  });
+
+  it("changes nothing when the board still has its columns, or the schema could not be read", () => {
+    const full = { ...schema, Text: "rich_text" };
+    expect(fitFieldsToSchema(laura, full).board.fields).toEqual(laura.fields);
+    expect(fitFieldsToSchema(laura, full).notes).toEqual([]);
+    expect(fitFieldsToSchema(laura, {}).board).toBe(laura);
   });
 });

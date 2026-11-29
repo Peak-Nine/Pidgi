@@ -52,6 +52,8 @@ import {
   notionChildren,
   notionIdFor,
   notionProperties,
+  fitFieldsToSchema,
+  type BoardSchema,
   parseSlackPermalinks,
   readFieldState,
   slackToPlain,
@@ -107,24 +109,33 @@ export async function person(client: any, userId: string): Promise<{ name: strin
   }
 }
 
-const schemaCache = new Map<string, { at: number; projects: string[] }>();
-/** Project options straight from the board's Notion schema (cached 10 minutes). */
-export async function projectOptions(board: TaskBoard | undefined): Promise<string[]> {
-  if (!board?.fields.project) return [];
+const schemaCache = new Map<string, { at: number; projects: string[]; types: BoardSchema }>();
+/** The board's Notion schema: project options and every column's type (cached 10 minutes). */
+async function boardSchema(board: TaskBoard, fresh = false): Promise<{ projects: string[]; types: BoardSchema }> {
   const hit = schemaCache.get(board.databaseId);
-  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.projects;
+  if (!fresh && hit && Date.now() - hit.at < 10 * 60 * 1000) return hit;
   try {
     const db: any = board.dataSourceId
       ? await notionDataSourceClient().request({ path: `data_sources/${board.dataSourceId}`, method: "get" })
       : await notionClient().databases.retrieve({ database_id: board.databaseId });
-    const prop = db?.properties?.[board.fields.project];
+    const props: Record<string, any> = db?.properties || {};
+    const types: BoardSchema = {};
+    for (const [name, def] of Object.entries(props)) types[name] = String((def as any)?.type || "");
+    const prop = board.fields.project ? props[board.fields.project] : undefined;
     const projects: string[] = (prop?.select?.options || prop?.multi_select?.options || []).map((o: any) => String(o.name));
-    schemaCache.set(board.databaseId, { at: Date.now(), projects });
-    return projects;
+    const entry = { at: Date.now(), projects, types };
+    schemaCache.set(board.databaseId, entry);
+    return entry;
   } catch (e: any) {
     console.warn(`[tasks] could not read the schema of ${board.label}: ${e?.message || e}`);
-    return hit?.projects || [];
+    return hit || { projects: [], types: {} };
   }
+}
+
+/** Project options straight from the board's Notion schema (cached 10 minutes). */
+export async function projectOptions(board: TaskBoard | undefined): Promise<string[]> {
+  if (!board?.fields.project) return [];
+  return (await boardSchema(board)).projects;
 }
 
 export async function projectOptionsByBoard(boards: TaskBoard[]): Promise<Record<string, string[]>> {
@@ -494,8 +505,12 @@ export async function runTaskCapture(client: any, deps: TaskDeps, ev: TaskEvent,
  * Used by "Add to board" on a single card and by "Add selected" on a GTD overview.
  * The caller has already checked that the clicker may add to this board.
  */
-export async function writeDraft(client: any, board: TaskBoard, d: DraftPayload): Promise<{ page: any; project: string | null; people: string[]; notes: string[] }> {
-  const notes: string[] = [];
+export async function writeDraft(client: any, configured: TaskBoard, d: DraftPayload): Promise<{ page: any; project: string | null; people: string[]; notes: string[] }> {
+  // Check the columns against the live board right before writing (fresh read: a renamed
+  // column must not wait for the cache to expire).
+  const fitted = fitFieldsToSchema(configured, (await boardSchema(configured, true)).types);
+  const board = fitted.board;
+  const notes: string[] = [...fitted.notes];
   let project = board.fields.project ? d.p : null;
   if (project) {
     const options = await projectOptions(board);
