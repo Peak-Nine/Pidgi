@@ -13,7 +13,7 @@ process.env.TENDI_DATA_DIR = mkdtempSync(path.join(os.tmpdir(), "sss-test-"));
 
 import { isEligible, relativeYear, readableCase, parseLibraryHtml, guessOrgWebsite, type LibraryCase } from "../tendi/sss/library";
 import { pickCase } from "../tendi/sss/pick-case";
-import { validateCopy, captionProblems } from "../tendi/sss/validate-copy";
+import { validateCopy, captionProblems, fitPill } from "../tendi/sss/validate-copy";
 import { textOps, logoOps, assetIdFrom, exportUrl, type LogoSlot } from "../tendi/sss/canva-build";
 import { encodeNotes, decodeNotes, weekStartBrussels, isoDate, buildsThisWeek, brusselsDay } from "../tendi/sss/notion-log";
 import { createScaleSustain, loadSssState, saveSssState } from "../tendi/sss/job";
@@ -133,6 +133,24 @@ describe("Scale & Sustain Stories: copy checks and Canva operations", () => {
     const v = validateCopy(ve.deck, veCase);
     expect(v.problems).toEqual([]);
     expect(v.deck.timeline.map((t) => t.pill)).toEqual(["year 1", "years 2-4", "year 5", "year 6"]);
+  });
+
+  it("puts timeline items in the case's order itself (30 Nov 2026: five failed attempts on order alone)", () => {
+    const shuffled = JSON.parse(JSON.stringify(ve.deck));
+    shuffled.timeline = [shuffled.timeline[2], shuffled.timeline[0], shuffled.timeline[3], shuffled.timeline[1]];
+    const v = validateCopy(shuffled, veCase);
+    expect(v.problems).toEqual([]);
+    expect(v.deck.timeline.map((t) => t.step_index)).toEqual(ve.deck.timeline.map((t: any) => t.step_index));
+    const twice = JSON.parse(JSON.stringify(ve.deck));
+    twice.timeline[2].step_index = twice.timeline[1].step_index;
+    expect(validateCopy(twice, veCase).problems.join(" ")).toMatch(/same case step twice/);
+  });
+
+  it("pills always fit the 9-character pill (30 Nov 2026: \"years 17-18\" is too long)", () => {
+    expect(fitPill("years 17-18", 9)).toBe("yrs 17-18");
+    expect(fitPill("years 2-4", 9)).toBe("years 2-4");
+    expect(fitPill("year 14", 9)).toBe("year 14");
+    expect(fitPill("years 101-120", 9)).toBe("year 101");
   });
 
   it("caption: the code adds the fixed ending with the link to this exact case", () => {

@@ -68,16 +68,21 @@ export function validateCopy(raw: any, caseData: LibraryCase): { deck: Deck; pro
   if (/^How\b/.test(deck.cover.subheadline)) problems.push('cover.subheadline must not start with "How" (the headline does)');
 
   // Timeline: exactly 4 steps, chronological, first and last included, no calendar years
-  const steps: any[] = Array.isArray(deck.timeline) ? deck.timeline : [];
+  // Each item stands on its own (pill, header, text for one case step), so the code puts them
+  // in the case's order itself; on 30 Nov 2026 a build failed five times on the order alone.
+  const steps: any[] = (Array.isArray(deck.timeline) ? deck.timeline : [])
+    .map((s: any, k: number) => ({ s, k }))
+    .sort((a: { s: any; k: number }, b: { s: any; k: number }) => Number(a.s?.step_index) - Number(b.s?.step_index) || a.k - b.k)
+    .map((x: { s: any; k: number }) => x.s);
   if (steps.length !== 4) problems.push(`timeline has ${steps.length} items (needs 4)`);
   const fy = firstYear(caseData);
   const caseSteps = caseData.evolution || [];
   const idx = steps.map((s) => Number(s?.step_index));
-  if (idx.some((i, k) => k > 0 && i <= idx[k - 1])) problems.push("timeline steps are not in chronological order");
+  if (idx.some((i, k) => k > 0 && i === idx[k - 1])) problems.push("timeline uses the same case step twice; pick 4 different steps");
   if (caseSteps.length && (idx[0] !== 0 || idx[idx.length - 1] !== caseSteps.length - 1)) problems.push("timeline must include the first and the last step of the case");
   deck.timeline = steps.map((s, k) => {
     const step = caseSteps[Number(s?.step_index)];
-    const pill = step && fy ? relativeYear(step.label, fy) : null;
+    const pill = step && fy ? fitPill(relativeYear(step.label, fy), map.timelineLimits.pill) : null;
     if (!pill) problems.push(`timeline item ${k + 1} points to a step without a year`);
     const out = { ...s, pill, header: tidy(s?.header), text: tidy(s?.text) };
     check(`timeline ${k + 1} header`, out.header, map.timelineLimits.header);
@@ -110,6 +115,19 @@ export function validateCopy(raw: any, caseData: LibraryCase): { deck: Deck; pro
   deck.website = typeof deck.website === "string" ? deck.website.trim() : "";
   deck.notes_for_team = tidy(deck.notes_for_team || "");
   return { deck: deck as Deck, problems };
+}
+
+/**
+ * The pill is made by the code from the case's own dates, so it must always fit: Claude cannot
+ * fix it. "years 17-18" (11) is too long for the 9-character pill; 52 library steps span years.
+ * Try "years 17-18", then "yrs 17-18", then the first year alone ("year 17").
+ */
+export function fitPill(pill: string | null, limit: number): string | null {
+  if (!pill || pill.length <= limit) return pill;
+  const m = pill.match(/^years (\d+)-(\d+)$/);
+  if (!m) return pill;
+  for (const p of [`yrs ${m[1]}-${m[2]}`, `year ${m[1]}`]) if (p.length <= limit) return p;
+  return `year ${m[1]}`;
 }
 
 const shortOrgName = (org: string) => String(org || "").replace(/\s*\(.*?\)\s*/g, " ").trim();

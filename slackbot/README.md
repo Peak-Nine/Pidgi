@@ -14,7 +14,7 @@ Brain: Claude on the Anthropic API, running a tool-use loop over the Teamleader 
 
 1. https://api.slack.com/apps → open your app.
 2. **OAuth & Permissions** → **Bot Token Scopes** add: `app_mentions:read`, `chat:write`,
-   `im:history`, `im:read`, `im:write`. Then **Install to Workspace** and copy the
+   `im:history`, `im:read`, `im:write`, `files:read` (to read attached PDFs and Word files). Then **Install to Workspace** and copy the
    **Bot User OAuth Token** (`xoxb-...`) → `SLACK_BOT_TOKEN`.
 3. **Basic Information → App Credentials → Signing Secret**. Regenerate it (it was exposed in
    a screenshot), then copy the fresh value → `SLACK_SIGNING_SECRET`.
@@ -75,3 +75,189 @@ npm run build && npm run slackbot         # starts on PORT (default 3000)
   rate, so the bot won't invent one.
 - Write actions are gated by `SLACK_WRITE_ALLOWLIST`. Strongly recommended to set it.
 - Don't paste tokens/secrets into chats or screenshots. Store them only as host env vars.
+
+## Attachments
+
+Pidgi reads files posted with a message: PDF, Word (.docx) and plain text. It needs the `files:read` bot scope.
+- A file on the message itself is always read. A DM with only a file works too: Pidgi says what it is and asks what to do.
+- When the message has no file but points at one ("the attached offer", "deze offerte"), Pidgi reads the
+  latest file posted earlier in the same thread.
+- At most 3 files per message, up to 60,000 characters each (`PIDGI_ATTACHMENT_CHARS`). Longer files are
+  cut, and Pidgi is told so.
+- Scanned PDFs without a text layer, images, spreadsheets and PowerPoint are not read. Pidgi says so
+  instead of guessing.
+
+The reading code is shared with Tendi (`tendi/files.ts`).
+
+## Deal won → Teamleader project
+
+Same flow as the Cowork `deal-won` skill, from Slack:
+
+> @Pidgi make a Teamleader project based on the attached offer
+> @Pidgi Recma accepted, launch the project, start 1 December
+
+1. Pidgi finds the deal and the quotation in Teamleader and asks when more than one fits.
+2. It reads the gate structure from the attached offer, or from the quotation's lines when there is no file:
+   one group per gate, what the client pays per gate, the deliverables and their hours. It copies the
+   numbers as written and asks when hours are given in days, when the start date is missing, or when the
+   offer and the quotation disagree.
+3. It posts a card in the thread. Code, not the model, works out each gate's internal budget (60% of its
+   revenue, rounded to the euro), checks that the gates add up to the quotation total, and warns when they
+   don't, when a deliverable has no hours, or when a project for that deal was already made from an earlier card.
+4. **✅ Mark won + create project** (with a confirm step, since winning a deal can't be undone):
+   - accepts the quotation and marks the deal won (skipped when Teamleader says that's already done)
+   - creates the project for the deal's customer
+   - links the deal and the quotation
+   - assigns Niels (change with `PIDGI_PROJECT_OWNER_ID`)
+   - creates one group per gate (fixed price = gate revenue, internal budget = 60%) and the deliverable
+     tasks inside them (`parent_fixed_price`, hours as estimate)
+   - a gate whose scope is still open becomes a €0 / €0 placeholder with one placeholder task
+5. The card turns into the result with a link to the project. If a step fails, the run stops, the card
+   lists what was done, and **Retry the rest** continues from that step without making a second project.
+
+Who can do what:
+- Only people on `SLACK_WRITE_ALLOWLIST` can ask for a card or click it.
+- The model can't call `teamleader_win_deal` or `teamleader_accept_quotation` at all. Those two only run
+  from the card's button. To mark a deal won without a project, do it in Teamleader.
+
+Cards are saved in Pidgi's data folder (`launches/`). Without a persistent disk, a redeploy forgets open
+cards and their button answers that the card has expired.
+
+## Task capture: Slack thread → item on a Notion board
+
+Tag Pidgi in a thread (or right under the messages you mean) and say where it should go:
+
+> @Pidgi turn this into a task for Laura by Friday
+> @Pidgi maak hier een taak van voor Sankhya
+> @Pidgi zet dit op de touchdown
+> @Pidgi talking point for the team sync
+> @Pidgi task for Laura https://peak-nine.slack.com/archives/C.../p... (a pasted message link is read instead)
+
+The boards (all in `slackbot/taskboards.ts`):
+
+| Key | Board in Notion | What goes there | Who can use it |
+| --- | --- | --- | --- |
+| `laura` | 🐝 Laura's Magic Work → Backlog | Laura's tasks | everyone |
+| `sankhya` | 🧭 Sankhya's Work Board → Backlog | Sankhya's tasks | everyone |
+| `touchdown` | 🏈 Touchdown → ✨ Agenda | topics for the Niels and Jonas one-on-one | Niels and Jonas only |
+| `team` | 🚂 Peak Nine Syncs (Internal) → ✏️ Talking Points | topics for the team meeting | everyone |
+
+What happens:
+1. Pidgi reads the thread it was tagged in. Tagged at the top level, it reads the last 15 messages
+   above and opens the threads under the three most recent ones that have replies.
+2. One Claude call distils the item: board, title, a few lines of context, deadline, project, links,
+   and on meeting boards who picks it up. The code then checks it against the conversation: a deadline
+   is only kept when the words that state it really appear in the thread, links must appear in the
+   thread, the project must be an option on that board, the person must be on the team, and the board
+   must be one the requester may use. Weekdays come from a calendar table in the prompt, never from the
+   model's own arithmetic.
+3. Each item is posted as a draft card with pickers (board, deadline, project, and on meeting boards
+   who picks it up) and three buttons: ✅ Add to board, ✏️ Edit text, Discard. Nothing is written to
+   Notion before ✅.
+4. ✅ writes one row with that board's own columns. Context and links go in a column when the board has
+   one, otherwise in the page body. The page body always says where it came from, with a link back to
+   the Slack thread. The card turns into a link to the new row.
+
+Who fills which person column:
+- Laura's and Sankhya's boards: **Owner** = the person who asked (on Laura's board the one filled-in
+  Owner was the person who requested the work).
+- Touchdown agenda: **Assignee** = whoever the conversation names as picking it up (editable on the card).
+- Team sync talking points: **Creator** = the person who asked, **Assignee** = whoever picks it up.
+
+Who can click: the person who asked, plus anyone on `SLACK_WRITE_ALLOWLIST` (everyone if that list is empty).
+
+**Private boards.** The Touchdown agenda (and the rest of the Touchdown page) can only be read by Niels
+and Jonas, but anyone on the team may put a topic on it ("put this on the touchdown"). They get the
+normal draft card and ✅ Add to board, just no link to the agenda, and a question about it ("what's on
+the touchdown?") gets the neutral line below.
+👾 Mothership (Niels's Pending Tasks) and the ♟️ Must Win Battle Board are Niels only. Say "put this on my
+mothership" to add a task there; it lands in Pending Tasks with Tags = Tasks.
+
+For anyone outside a board's circle, all of this is enforced in code, not left to the model:
+- Naming the board ("touchdown", "mothership", "must win battle", "mwb") gets one line,
+  "I'm afraid my settings can't help you with that, please discuss with Niels.", before the model or
+  the thread is touched. Any answer that still names such a board is replaced by that same line.
+- The board isn't offered to the model, isn't in the picker, and ✅ Add to board refuses it
+  (Touchdown excepted, since anyone may add to it).
+- Pidgi's general Notion tools hide the board and everything under it, at any depth: search leaves it
+  out, child pages and databases are left out of page content, and opening, querying or editing is
+  refused with the same line. When Notion can't say where a page lives (network error, rate limit),
+  Pidgi treats it as private.
+- A turn that touched a private board is not kept in a channel's memory (that memory is shared by
+  everyone who talks to Pidgi in the channel). In a DM it is.
+- Outside a DM, private boards are left out of the board picker and the "I can add things to…" line,
+  unless the card is for that board.
+
+What the code can't cover: a draft card or answer posted in a channel is visible to everyone in that
+channel, so use a DM with Pidgi for anything sensitive. And people who can open these pages in Notion
+itself can still see them there; Pidgi only controls what goes through Pidgi.
+
+A question about tasks ("what tasks does Laura have this week?", "what's on the Touchdown agenda?") is
+recognised as a question and goes to Pidgi's normal brain. Pidgi's general Notion tools are blocked from
+adding rows to any of these boards, so every new item passes through a draft card.
+
+**Jonas's and Niels's Magic Boards.** 🎹 Jonas's Magic Board and ☕ Niels's Magic Board work like Laura's
+and Sankhya's: open to the whole team, same columns. "Task for Jonas" goes to Jonas's board, "task for Niels"
+(from someone else) to Niels's board. When Niels asks for himself ("for me", "my board") it still goes to his
+private Mothership. Niels's Magic Board shows up inside Mothership as a linked tab, set up in Notion. In GTD,
+Jonas's own actions go to Jonas's board; Touchdown is for what Niels and Jonas need to decide together.
+
+**Events list.** Anyone can say "put this on the events list" (or "zet dit evenement op de lijst") in a thread
+about an event. The card fills Event name, Start date, End date (only when the dates are really in the
+conversation), Link (the first link from the thread), Theme, and Owner = whoever asked. It goes to the
+Events database on "Events worth attending"; Pidgi's Notion connection must be added to that database.
+
+**GTD (Niels only, DM only).** Niels's Notion AI meeting notes land in 🎙️ Recordings. In a DM with Pidgi:
+- `GTD` takes the newest recording that has content and no GTD yet,
+- `GTD GIZ` takes the newest recording whose title or meeting title has those words,
+- `GTD <notion link>` takes that recording (only if it is in Recordings),
+- `GTD today` (or `GTD vandaag`) takes every recording from today without GTD yet, oldest first, one overview each.
+
+How it works:
+1. Pidgi reads the summary, the notes and the full transcript (up to 200,000 characters).
+2. Claude makes two passes. The first lists every follow-up. The second rereads the recording, adds what was
+   missed, drops duplicates and things that aren't tasks, and flags items that look like an open task already on
+   a board (only boards the person asking may read).
+3. Every suggestion carries a word-for-word quote from the recording. Pidgi checks that quote in code: no quote
+   found, no suggestion. A deadline needs its own quote too.
+4. One overview message per recording, grouped per board (Mothership, Jonas's board, Touchdown, Sankhya's and
+   Laura's boards), with checkboxes. Likely duplicates start unticked. "✏️ Edit a task" changes title,
+   context, board or deadline; "✅ Add selected" writes the ticked ones with the quote and a link to the
+   recording; "Discard the rest" closes it. Only the person who ran GTD can use the buttons.
+5. The overview shows how many came from each pass, how many were dropped, and the approximate cost of the run.
+
+The recording's GTD checkbox is ticked once its overview is up (Pidgi adds that column if it is missing). If a
+pass fails, the recording is not ticked, so `GTD` picks it up again.
+
+Settings (optional, in Render env): `GTD_MODEL` (default `claude-opus-5-5`) and `GTD_EFFORT` (default `high`).
+The cost shown is an estimate from token counts and list prices; the Anthropic console has the real figure.
+
+Overviews are stored in Pidgi's data folder (`PIDGI_DATA_DIR`, or `/var/data` on a Render disk). Without a
+persistent disk, a redeploy forgets open overviews and their buttons answer "This overview has expired".
+
+Recordings is on Niels's private list, so nobody else can read it through Pidgi. In a channel, GTD
+answers that it only works in a DM.
+
+### One-time setup
+
+Slack app (api.slack.com/apps → Pidgi):
+1. **OAuth & Permissions → Bot Token Scopes**: add `channels:history`, `groups:history` and `mpim:history`
+   (to read channel, private channel and group DM threads). `users:read` and `users:read.email` should already
+   be there. Then **Reinstall to Workspace**.
+2. **Interactivity & Shortcuts**: switch on, Request URL = the same as Event Subscriptions:
+   `https://<pidgi-host>/slack/events`. Save.
+3. Pidgi must be a member of the channel it reads (Slack offers to invite it when you tag it).
+
+Notion: add the Pidgi integration (••• → Connections) to 🐝 Laura's Magic Work, 🧭 Sankhya's Work Board,
+the ✏️ Talking Points database on Peak Nine Syncs (Internal), the ✨ Agenda database on Touchdown, and
+👾 Mothership. Mothership has several data sources, so Pidgi writes to its Pending Tasks data source with
+the newer Notion API version (2025-09-03); everything else still uses 2022-06-28.
+If `TASK_BOARDS` is set on Render, it replaces the built-in boards, Mothership included.
+Without that, ✅ answers with a "no access" message and the draft stays.
+
+Render: nothing new is required. Optional: `TASK_MODEL`, `TASK_BOARDS`, `TASK_TEAM` (see `.env.example`).
+
+Code: `slackbot/taskboards.ts` (boards, team and pure helpers, unit-tested in `test/pidgi-taskboards.test.ts`),
+`slackbot/tasks.ts` (Slack, Notion and Claude calls; flow tests in `test/pidgi-tasks-flow.test.ts`) and the
+private-board guard in `slackbot/notion.ts` (`test/pidgi-notion-guard.test.ts`). Typecheck with
+`npm run slackbot:check`.
