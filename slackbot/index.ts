@@ -118,6 +118,18 @@ interface Turn {
   slack?: { channel: string; thread_ts?: string };
 }
 
+// Tool-use rounds per message. A planning request touching several projects needs ~10-15.
+const MAX_STEPS = Number(process.env.PIDGI_MAX_STEPS) || 30;
+
+/** One line listing the writes that went through in an unfinished turn (from the code, not the model). */
+function changesLine(writes: string[]): string {
+  if (!writes.length) return "Nothing was changed in Teamleader, Calendar or Notion in this message.";
+  const counts = new Map<string, number>();
+  for (const w of writes) counts.set(w, (counts.get(w) || 0) + 1);
+  const list = [...counts].map(([n, c]) => `${n.replace(/^teamleader_|^gcal_|^notion_/, "").replace(/_/g, " ")}${c > 1 ? ` ×${c}` : ""}`).join(", ");
+  return `Already changed in this message: ${list}.`;
+}
+
 // Attachments: how much of each file goes into the model's turn (the rest is cut, and said so).
 const ATTACH_MAX_FILES = 3;
 const ATTACH_CHARS = Number(process.env.PIDGI_ATTACHMENT_CHARS) || 60_000;
@@ -287,6 +299,15 @@ Do these in order. First present the WHOLE plan (channel name, page location, me
    - Weekly sync: ONLY if the project external_budget is €10,000 or more. 30 min, the project crew only (not the whole studio) as attendees, as ONE weekly recurring event for the project's duration (use the recurrence field, e.g. ["RRULE:FREQ=WEEKLY;COUNT=N"]). Pick a fixed weekday/time that is free for the crew and outside the lunch window, and link the Agenda page in the description. If under €10k, skip the weekly sync and say why.
 5. Channel bookmarks: once the channel exists and the Notion page and Agenda are in place, FIRST call list_slack_bookmarks and only add_slack_bookmarks for links that are not already there (never create a duplicate bookmark). The three bookmarks are: Teamleader (URL format https://focus.teamleader.eu/projects/[project_id]/work-breakdown), the Notion project page (its real URL), and the Team Agenda (the Agenda database's own page URL). If duplicates already exist on the channel, remove the extras with remove_slack_bookmark. Skip any whose link you don't actually have rather than guessing.
 6. Welcome message: draft a short message for the new channel (what the project is, crew and roles, onboarding time and any weekly-sync time, links to the Notion page and the Teamleader project), show it for approval, then post with send_slack_message.
+
+Working efficiently:
+- You have a limited number of tool rounds per message. When lookups don't depend on each other
+  (several people, projects or dates), call those tools together in ONE step instead of one per step.
+- For a request with several bookings, gather what you need, then present the whole plan for a go.
+  Don't look up more than the request needs.
+- Holidays and days off (OOO) cannot be booked in Teamleader with your tools: there is no tool for
+  days off. Don't search for one. Say so once, ask the person to add it in Teamleader themselves, and
+  plan the other work around those dates.
 
 Accuracy:
 - Never invent numbers, IDs, dates or names. If unsure, say so. If a tool returns nothing,
@@ -1020,7 +1041,10 @@ async function main(): Promise<void> {
     }
 
     let finalText = "";
-    for (let step = 0; step < 16; step++) {
+    // Writes that went through in this turn, so an unfinished turn can say exactly what changed.
+    const writes: string[] = [];
+    let ranOut = true;
+    for (let step = 0; step < MAX_STEPS; step++) {
       const resp = await anthropic.messages.create(
         {
           model: MODEL,
@@ -1053,6 +1077,7 @@ async function main(): Promise<void> {
             } catch (e: any) {
               out = { isError: true, text: `Tool ${block.name} did not finish: ${e?.message || e}` };
             }
+            if (!out.isError && isWriteTool(block.name)) writes.push(block.name);
             toolResults.push({
               type: "tool_result",
               tool_use_id: block.id,
@@ -1076,11 +1101,34 @@ async function main(): Promise<void> {
         messages.push({ role: "assistant", content: resp.content });
         continue;
       }
+      ranOut = false;
       break;
     }
 
     finalText = finalText.trim();
-    if (!finalText) finalText = "I took too many steps without finishing. Try a more specific question.";
+    if (ranOut) {
+      // Out of steps: one last call WITHOUT tools, so the person gets what was found so far and
+      // what is left, instead of losing the whole turn.
+      console.warn(`[ask] ran out of ${MAX_STEPS} steps; writes this turn: ${writes.join(", ") || "none"}`);
+      const note = `You have used all ${MAX_STEPS} steps for this message, so you cannot call tools now. In a few short lines tell the person: what you found, what is still left to do, and anything you need from them. Do not claim changes you did not make. End by saying they can reply "continue" and you'll pick up from here.`;
+      const last = messages[messages.length - 1];
+      if (last?.role === "user" && Array.isArray(last.content)) (last.content as any[]).push({ type: "text", text: note });
+      else messages.push({ role: "user", content: note });
+      let wrap = "";
+      try {
+        const resp = await anthropic.messages.create(
+          { model: MODEL, max_tokens: 2000, system, tools: anthropicTools as any, tool_choice: { type: "none" } as any, messages },
+          { timeout: 150000 }
+        );
+        recordUsage(MODEL, resp.usage);
+        wrap = resp.content.filter((b): b is Anthropic.TextBlock => b.type === "text").map((b) => b.text).join("").trim();
+      } catch (e: any) {
+        console.error("[ask] wrap-up after running out of steps failed:", e?.message || e);
+      }
+      finalText = [finalText, wrap].filter(Boolean).join("\n\n") || "I ran out of steps before I could finish, and couldn't summarise where I got to. Try splitting the request into smaller parts.";
+      // Said by the code, not the model, so it can't be left out or misremembered.
+      finalText += `\n\n_${changesLine(writes)}_`;
+    }
 
     // A turn that touched a private board is only remembered in a DM: a channel's memory is
     // shared by everyone who talks to Pidgi there.
