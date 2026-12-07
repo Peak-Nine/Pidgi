@@ -392,3 +392,37 @@ describe("scout/service", () => {
     expect(verdictFromReaction("tada")).toBe(null);
   });
 });
+
+describe("watch list (UNDP India, 6 Dec 2026)", async () => {
+  const { watchedAs, watchList } = await import("../tendi/scout/watch.js");
+  const { prefilter } = await import("../tendi/scout/filter.js");
+  const { postable } = await import("../tendi/scout/digest.js");
+  const base = { id: "undp:1", source: "undp" as const, buyer: "UNDP", country: "", deadline: "", published: "", url: "https://x", summary: "" };
+
+  it("spots UNDP India in the country field or the title tail", () => {
+    expect(watchedAs({ ...base, title: "Consultancy for climate finance - UNDP - INDIA" })).toBe("UNDP India");
+    expect(watchedAs({ ...base, title: "Evaluation of programme", country: "India" })).toBe("UNDP India");
+    expect(watchedAs({ ...base, title: "Evaluation of programme", country: "Indonesia" })).toBeNull();
+    expect(watchedAs({ ...base, buyer: "GIZ", title: "Study", country: "India" })).toBeNull();
+  });
+
+  it("SCOUT_WATCH replaces the list, and off switches it off", () => {
+    expect(watchList({ SCOUT_WATCH: "GIZ Kenya=GIZ@Kenya" } as any).map((w: { label: string }) => w.label)).toEqual(["GIZ Kenya"]);
+    expect(watchList({ SCOUT_WATCH: "off" } as any)).toEqual([]);
+  });
+
+  it("a watched service notice passes the filter without keywords; supplies still drop", () => {
+    const svc = { ...base, title: "Individual Consultant - Monitoring Expert - UNDP - INDIA", meta: { watched: "UNDP India" } };
+    expect(prefilter({ ...svc, meta: undefined }).keep).toBe(prefilter({ ...svc, meta: undefined }).hits.length > 0);
+    expect(prefilter(svc).keep).toBe(true);
+    expect(prefilter({ ...svc, title: "Supply of laptops - UNDP - INDIA" }).keep).toBe(false);
+  });
+
+  it("watched items are posted from score 20 up, others only from possible", () => {
+    const sc = (score: number, verdict: string, watched?: string) => ({ ...base, title: "t", meta: watched ? { watched } : undefined, scored: { score, verdict } as any });
+    expect(postable(sc(25, "weak", "UNDP India") as any)).toBe(true);
+    expect(postable(sc(10, "weak", "UNDP India") as any)).toBe(false);
+    expect(postable(sc(25, "weak") as any)).toBe(false);
+    expect(postable(sc(45, "possible") as any)).toBe(true);
+  });
+});

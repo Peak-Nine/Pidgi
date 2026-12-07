@@ -52,7 +52,7 @@ export const NATIONAL_ONLY =
 // Meta keys that describe the source's own classification, not the assignment.
 // TED's category is the CPV label we searched on ("consultancy services"), so it
 // would let every TED notice through the keyword filter.
-const META_SKIP = new Set(["ted_category", "notice_type", "closing_raw", "status", "legislation"]);
+const META_SKIP = new Set(["ted_category", "notice_type", "closing_raw", "status", "legislation", "watched"]);
 
 // Sources whose notice text is long boilerplate ("the consultant shall...", "evaluation
 // criteria"): every notice would match, so only the title and project name count.
@@ -84,7 +84,9 @@ export function prefilter(o: Opportunity): PrefilterResult {
   const servicey = /(consult|advis|service|study|strategy|evaluat|assessment|research|training|technical assistance|expert)/.test(title);
   if (process.env.SCOUT_KEEP_NATIONAL !== "1" && NATIONAL_ONLY.test(o.title)) misses.push("national consultant (nationals only)");
   const nationalOnly = misses.some((m) => m.startsWith("national consultant"));
-  const keep = hits.length > 0 && !nationalOnly && (misses.length === 0 || (servicey && misses.length <= 1));
+  // A watched buyer (watch.ts) passes on a service-like title even without a keyword hit.
+  const enough = hits.length > 0 || (!!o.meta?.watched && servicey);
+  const keep = enough && !nationalOnly && (misses.length === 0 || (servicey && misses.length <= 1));
   return { keep, hits: hits.slice(0, 8), misses };
 }
 
