@@ -8,6 +8,7 @@
  * punctuation (house style).
  */
 import { daysUntil } from "./filter.js";
+import { WATCH_MIN_SCORE } from "./watch.js";
 import { recordDigest, recordPosted, saveState } from "./store.js";
 import type { RunResult } from "./run.js";
 import type { RunSummary, ScoredOpportunity } from "./types.js";
@@ -42,12 +43,18 @@ export function deadlineText(iso: string, now = new Date()): string {
   return `deadline ${shortDate(iso)} (in ${d} day${d === 1 ? "" : "s"})`;
 }
 
+/** Posted: strong and possible fits, plus watched buyers (watch.ts) unless clearly off. */
+export function postable(s: ScoredOpportunity): boolean {
+  return s.scored.verdict !== "weak" || (!!s.meta?.watched && s.scored.score >= WATCH_MIN_SCORE);
+}
+
 export function itemText(it: ScoredOpportunity, now = new Date()): string {
   const s = it.scored;
   const facts = [it.buyer, it.country, deadlineText(it.deadline, now), SOURCE_LABEL[it.source] || it.source].filter(Boolean).map(esc).join(" · ");
   const value = it.meta?.estimated_value ? ` · est. ${esc(it.meta.estimated_value)}` : "";
   const pb = s.playbook && PLAYBOOK_LABEL[s.playbook] ? ` · ${PLAYBOOK_LABEL[s.playbook]}` : "";
-  const lines = [`*<${it.url}|${esc(it.title)}>*`, `${facts}${value}`, `Fit ${s.score}/100 (${s.verdict})${pb}`, `_${esc(s.why)}_`];
+  const watch = it.meta?.watched ? `👀 On the watch list: ${esc(it.meta.watched)}\n` : "";
+  const lines = [`${watch}*<${it.url}|${esc(it.title)}>*`, `${facts}${value}`, `Fit ${s.score}/100 (${s.verdict})${pb}`, `_${esc(s.why)}_`];
   if (s.flags.length) lines.push(`⚑ ${s.flags.map(esc).join(" · ")}`);
   return lines.join("\n");
 }
@@ -79,10 +86,10 @@ export function headerText(run: RunResult, now = new Date()): string {
   const lines = [`🔭 *Scout, ${longDate(now)}*`];
   if (run.model === "(dry run)") {
     lines.push(`Dry run: ${s.newItems} new notices screened, ${s.prefiltered} passed the keyword filter, ${run.scored.length} would go to the scorer. Nothing was sent to Claude and nothing was stored.`);
-  } else if (!run.scored.length || strong + possible === 0) {
+  } else if (!run.scored.length || !run.scored.some(postable)) {
     lines.push(`Nothing new worth a look today. ${s.newItems} new notice${s.newItems === 1 ? "" : "s"} screened, ${s.prefiltered} passed the keyword filter, ${run.scored.length} scored, none above the weak line.`);
   } else {
-    const shown = Math.min(strong + possible, Number(process.env.SCOUT_MAX_POSTS) || 15);
+    const shown = Math.min(run.scored.filter(postable).length, Number(process.env.SCOUT_MAX_POSTS) || 15);
     lines.push(`${strong} strong fit${strong === 1 ? "" : "s"}, ${possible} possible, ${weak} weak out of ${s.newItems} new notices. ${shown ? `The best ${shown} are in this thread.` : "Nothing above the weak line today."}`);
     lines.push(`React 👍 or 👎 on an item to teach Scout. Press *Start a proposal* on an item, or mention @Tendi in this thread and name the tender.`);
   }
@@ -104,7 +111,7 @@ export async function postDigest(slack: SlackPoster, channel: string, run: RunRe
   const maxPosts = Number(process.env.SCOUT_MAX_POSTS) || 15;
   // Slack allows about one message per second per channel; stay under it.
   const gapMs = Number(process.env.SCOUT_POST_GAP_MS) || 1200;
-  const items = run.scored.filter((s) => s.scored.verdict !== "weak").slice(0, maxPosts);
+  const items = run.scored.filter(postable).slice(0, maxPosts);
   if (!items.length && !postEmpty) return { headerTs: "", posted: 0 };
 
   const head = await slack.chat.postMessage({ channel, text: headerText(run, now), unfurl_links: false, unfurl_media: false });

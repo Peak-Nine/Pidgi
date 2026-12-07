@@ -17,6 +17,7 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { envInt } from "./env.js";
 import { prefilter } from "./filter.js";
+import { watchedAs } from "./watch.js";
 import { memoryHeadroomMb } from "./memory.js";
 import { resetBudgets } from "./http.js";
 import { scoreOpportunities } from "./scorer.js";
@@ -70,7 +71,8 @@ const SOURCE_BOOST: Record<string, number> = { enabel: 2, reliefweb: 1, worldban
  * seen, so they come back tomorrow while they are still inside the lookback window.
  */
 export function priority(o: Opportunity, hits: number): number {
-  return hits + (SOURCE_BOOST[o.source] || 0);
+  // Watched buyers (watch.ts) jump the scoring cap.
+  return hits + (SOURCE_BOOST[o.source] || 0) + (o.meta?.watched ? 100 : 0);
 }
 
 export function scoringOrder(a: { o: Opportunity; p: number }, b: { o: Opportunity; p: number }): number {
@@ -122,6 +124,8 @@ export async function runScout(opts: RunOptions): Promise<RunResult> {
   const ranked: { o: Opportunity; p: number }[] = [];
   const dropped: Opportunity[] = [];
   for (const o of fresh) {
+    const watched = watchedAs(o);
+    if (watched) o.meta = { ...(o.meta || {}), watched };
     const pf = prefilter(o);
     if (pf.keep) ranked.push({ o, p: priority(o, pf.hits.length) });
     else dropped.push(o);
