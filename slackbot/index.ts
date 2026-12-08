@@ -44,7 +44,7 @@ import { recordUsage, summarizeUsage } from "./usage.js";
 import { saveFormValue, loadFormValue, formsPersistent } from "./formstore.js";
 import { runTaskCapture, registerTaskActions, taskCaptureEnabled, TaskDeps } from "./tasks.js";
 import { runGtd, registerGtdActions } from "./gtd.js";
-import { parseGtd, bareNotionLink, isRecordingPage } from "./recordings.js";
+import { parseGtd, bareNotionLink, isRecordingPage, pickRecording, listRecordings, readRecording, hasContent, pickProblem } from "./recordings.js";
 import { buildPlan, savePlan, planBlocks, fallbackText, registerLaunchActions, proposeToolDef, type TlCall } from "./dealwon.js";
 import { downloadSlackFile, extractText, normalise, type SlackFileRef, type ExtractedFile } from "../tendi/files.js";
 import {
@@ -424,6 +424,20 @@ async function main(): Promise<void> {
 
   if (notionEnabled()) {
     anthropicTools.push(...(notionToolDefs as any[]));
+    // Niels's meeting recordings (🎙️ Recordings): the same reader GTD uses, same privacy rules.
+    anthropicTools.push({
+      name: "read_recording",
+      description:
+        "Read one of Niels's meeting recordings from 🎙️ Recordings in Notion: its title, link, Notion's summary and notes, and (when asked, or when there is no summary) the transcript. Use it when Niels asks about a meeting or wants something made from one (a team update, an email, a recap) and the conversation doesn't already hold enough of it. Pass page_id (or the recording's Notion link) when you know it, otherwise query with words from the meeting's title. Only works for Niels, in his DM with Pidgi. The general notion_* tools can't read these recordings' summary and transcript blocks; this tool can.",
+      input_schema: {
+        type: "object",
+        properties: {
+          page_id: { type: "string", description: "The recording's Notion page id or link" },
+          query: { type: "string", description: "Words from the recording's or meeting's title, e.g. \"WWF North Sea\"" },
+          include_transcript: { type: "boolean", description: "Also return the transcript (long). Default false." },
+        },
+      },
+    } as any);
     console.log(`Notion tools enabled (${notionToolDefs.length}).`);
   } else {
     console.log("Notion tools disabled (set NOTION_TOKEN to enable).");
@@ -621,6 +635,50 @@ async function main(): Promise<void> {
     }
     if (name === "get_dashboard_link") {
       return { text: dashboardLink(), isError: false };
+    }
+    if (name === "read_recording") {
+      // Same circle as GTD: whoever may read Mothership (where Recordings sits), and only in a DM.
+      const who = await resolveIdentity(slackUserId);
+      if (!boardsFor(who?.email || "", loadBoards()).some((b) => b.key === "mothership")) return { isError: true, text: PRIVATE_REPLY };
+      if (!turn?.slack?.channel || !isDirectMessage(turn.slack.channel)) {
+        return { isError: true, text: "Recordings can only be read in Niels's DM with Pidgi, so they stay private." };
+      }
+      if (turn) turn.private = true;
+      try {
+        const raw = String(input?.page_id || "");
+        const pageId = (raw.replace(/-/g, "").match(/[0-9a-f]{32}(?![0-9a-f])/gi) || []).pop()?.toLowerCase() || null;
+        const query = String(input?.query || "").trim() || null;
+        let row: any = null;
+        let content: any = null;
+        if (pageId || query) {
+          const p = await pickRecording({ pageId, query });
+          if (!p.ok) return { isError: true, text: pickProblem(p) };
+          ({ row, content } = p);
+        } else {
+          // No page and no words: the newest recording that has something in it.
+          for (const r of await listRecordings(10)) {
+            const c = await readRecording(r.id, r.title);
+            if (hasContent(c)) {
+              row = r;
+              content = c;
+              break;
+            }
+          }
+          if (!row) return { isError: true, text: "I couldn't find a recent recording with content." };
+        }
+        const wantTranscript = input?.include_transcript === true || !content.text.trim();
+        const transcript = wantTranscript && content.transcript ? content.transcript.slice(0, 60000) : "";
+        return {
+          isError: false,
+          text: [
+            `Recording: "${content.title}" (${row.url}), created ${row.created || "unknown"}.`,
+            content.text.trim() ? `Notion's summary and notes:\n${content.text.slice(0, 20000)}` : "Notion has no summary or notes for this recording.",
+            transcript ? `Transcript${content.transcript.length > 60000 ? " (first 60,000 characters)" : ""}:\n${transcript}` : "",
+          ].filter(Boolean).join("\n\n"),
+        };
+      } catch (e: any) {
+        return { isError: true, text: `Couldn't read the recording: ${e?.message || e}` };
+      }
     }
     if (name === "propose_project_launch") {
       if (!writeAllowed(slackUserId)) {

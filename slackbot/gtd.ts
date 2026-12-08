@@ -575,14 +575,41 @@ export async function runGtd(client: any, deps: TaskDeps, ev: TaskEvent, req: Gt
       await update(`GTD on ${content.title}: ${r.tasks.length} suggestions`, overviewBlocks(batch, boards));
       const ticked = await markDone(row);
       if (!ticked) await post("I couldn't tick this recording's GTD box in Notion: add a checkbox column called GTD to 🎙️ Recordings.");
-      summaries.push(`"${content.title}": ${r.tasks.length} suggestions`);
+      summaries.push(gtdMemory({ title: content.title, url: row.url, recordedOn: r.recordedOn, text: content.text, tasks: r.tasks }));
     } catch (e: any) {
       console.error("[gtd] failed:", e?.message || e);
       await update(`I couldn't finish GTD on *${content.title}* (${e?.message || e}). Try again in a minute; the recording is not ticked.`);
       summaries.push(`"${content.title}": failed`);
     }
   }
-  return { kind: "handled", summary: `GTD: ${summaries.join("; ")}.`, private: true };
+  return { kind: "handled", summary: summaries.join("\n\n---\n\n"), private: true };
+}
+
+/** How much of the recording's own summary and notes Pidgi keeps in the DM's memory after GTD. */
+export const GTD_MEMORY_CHARS = 6000;
+
+/**
+ * What Pidgi remembers in the DM after GTD on one recording, so a follow-up ("make an update on
+ * this for the team") has the recording to work from: title, link, Notion's summary and notes, and
+ * the suggested follow-ups. The full transcript stays out (too long); read_recording fetches it.
+ */
+export function gtdMemory(args: { title: string; url: string; recordedOn: string; text: string; tasks: GtdTask[] }): string {
+  const label = (key: string) => BOARDS.find((b) => b.key === key)?.label || key;
+  const text = args.text.trim();
+  const cut = text.length > GTD_MEMORY_CHARS;
+  const lines = [
+    `GTD on the recording "${args.title}" (${args.url}), recorded on ${args.recordedOn}: ${args.tasks.length} suggestion(s).`,
+    text
+      ? `Notion's summary and notes of this recording${cut ? ` (first ${GTD_MEMORY_CHARS} characters; read_recording has the rest)` : ""}:\n${text.slice(0, GTD_MEMORY_CHARS)}`
+      : "Notion gave no summary or notes for this recording; read_recording can fetch the transcript.",
+  ];
+  if (args.tasks.length) {
+    lines.push(
+      "Suggested follow-ups (not added to any board until the person clicks Add selected):\n" +
+        args.tasks.map((t) => `- ${t.title} → ${label(t.board)}${t.deadline ? `, by ${t.deadline}` : ""}`).join("\n")
+    );
+  }
+  return lines.join("\n\n");
 }
 
 // ── Buttons and the editor ─────────────────────────────────────────────────
