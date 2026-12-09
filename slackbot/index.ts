@@ -45,6 +45,7 @@ import { saveFormValue, loadFormValue, formsPersistent } from "./formstore.js";
 import { runTaskCapture, registerTaskActions, taskCaptureEnabled, TaskDeps } from "./tasks.js";
 import { runGtd, registerGtdActions } from "./gtd.js";
 import { parseGtd, bareNotionLink, isRecordingPage, pickRecording, listRecordings, readRecording, hasContent, pickProblem } from "./recordings.js";
+import { isSelfPlanner, checkSelfPlanning, selfPlanningLine, SELF_PLANNING_TOOLS } from "./selfplan.js";
 import { buildPlan, savePlan, planBlocks, fallbackText, registerLaunchActions, proposeToolDef, type TlCall } from "./dealwon.js";
 import { downloadSlackFile, extractText, normalise, type SlackFileRef, type ExtractedFile } from "../tendi/files.js";
 import {
@@ -628,10 +629,21 @@ async function main(): Promise<void> {
 
   async function callTool(name: string, input: any, slackUserId: string, turn?: Turn): Promise<{ text: string; isError: boolean }> {
     if (isWriteTool(name) && !writeAllowed(slackUserId)) {
-      return {
-        isError: true,
-        text: `Blocked: "${name}" changes the plan, and you are not on the write allowlist. Ask Niels to add your Slack ID, or use a read-only request.`,
-      };
+      // Self-service planning (PLANNING_SELF_SERVICE): their own reservations only, checked in code.
+      const who = SELF_PLANNING_TOOLS.has(name) ? await resolveIdentity(slackUserId) : null;
+      if (who && isSelfPlanner(who.email)) {
+        const why = await checkSelfPlanning(name, input, who.email, tlCall);
+        if (why) {
+          console.log(`[selfplan] refused ${name} for ${who.email}: ${why}`);
+          return { isError: true, text: `Blocked: ${why}` };
+        }
+        console.log(`[selfplan] allowed ${name} for ${who.email}`);
+      } else {
+        return {
+          isError: true,
+          text: `Blocked: "${name}" changes the plan, and you are not on the write allowlist. Ask Niels to add your Slack ID, or use a read-only request.`,
+        };
+      }
     }
     if (name === "get_dashboard_link") {
       return { text: dashboardLink(), isError: false };
@@ -1094,7 +1106,7 @@ async function main(): Promise<void> {
     if (identity && (identity.email || identity.name)) {
       system.push({
         type: "text",
-        text: `Who you are talking to right now: ${identity.name || "a Peak Nine teammate"}${identity.email ? ` (${identity.email})` : ""}. When they say "me", "my", "my agenda" or "my calendar", that means THIS person and THIS email — use their email directly as calendar_email for the gcal_* tools (and as the person for "my" tasks) without asking which calendar, unless they explicitly name someone else.${privateBoardsLine(identity.email)}`,
+        text: `Who you are talking to right now: ${identity.name || "a Peak Nine teammate"}${identity.email ? ` (${identity.email})` : ""}. When they say "me", "my", "my agenda" or "my calendar", that means THIS person and THIS email — use their email directly as calendar_email for the gcal_* tools (and as the person for "my" tasks) without asking which calendar, unless they explicitly name someone else.${privateBoardsLine(identity.email)}${!writeAllowed(slackUserId) && isSelfPlanner(identity.email) ? selfPlanningLine() : ""}`,
       });
     }
 
