@@ -76,6 +76,19 @@ npm run build && npm run slackbot         # starts on PORT (default 3000)
 - Write actions are gated by `SLACK_WRITE_ALLOWLIST`. Strongly recommended to set it.
 - Don't paste tokens/secrets into chats or screenshots. Store them only as host env vars.
 
+## Own planning only (self-service)
+
+People on `PLANNING_SELF_SERVICE` (comma-separated emails, default `sankhya@peaknine.studio`) may change
+their **own** Teamleader planning through Pidgi without being on `SLACK_WRITE_ALLOWLIST`:
+
+- book a reservation, only when it is assigned to themselves (not someone else, not a team)
+- move or delete a reservation, only when it is theirs now (Pidgi checks their own reservations, a year
+  back to a year ahead), and never hand it to someone else
+- everything else that changes Teamleader (deals, projects, other people's planning) stays blocked
+
+Their Slack email is matched to their Teamleader user by email. This is checked in code, not left to
+the model. Set `PLANNING_SELF_SERVICE=` (empty) on Render to switch it off for everyone.
+
 ## Attachments
 
 Pidgi reads files posted with a message: PDF, Word (.docx) and plain text. It needs the `files:read` bot scope.
