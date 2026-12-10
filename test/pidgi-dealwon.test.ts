@@ -110,7 +110,9 @@ describe("buildPlan", () => {
     expect(plan).toMatchObject({ title: "Peak Nine for Recma", customer_id: "c-1", customer_type: "company", customer_name: "Recma", status: "draft" });
     const text = JSON.stringify(planBlocks(plan!));
     expect(text).toContain("internal budget €15.000");
-    expect(text).not.toMatch(/\d+\s?%/);
+    expect(text).not.toContain("(60%)");
+    // Founders-only card (launch only runs in their DM): the margin check speaks up when rates are missing.
+    expect(text).toMatch(/No cost rates are set|margin/);
     expect(text).toContain("Mark won + create project");
   });
 

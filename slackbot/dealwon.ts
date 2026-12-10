@@ -20,6 +20,7 @@ import { writeFileSync, readFileSync, existsSync, readdirSync, mkdirSync } from 
 import path from "path";
 import os from "os";
 import { randomBytes } from "crypto";
+import { launchMarginWarnings } from "./hours.js";
 
 /** Internal cost budget as a share of gate revenue (protects margin). */
 export const INTERNAL_BUDGET_SHARE = 0.6;
@@ -288,6 +289,19 @@ export async function buildPlan(input: any, ctx: ProposeContext, tl: TlCall): Pr
   }
 
   const warnings = [...g.warnings, ...chk.warnings];
+  // The 40% margin: offer hours at the team average against each gate's internal budget. Warn only.
+  warnings.push(
+    ...launchMarginWarnings(
+      g.groups.map((x) => ({
+        title: x.title,
+        revenue: euros(x.revenue),
+        internalBudget: internalBudget(x.revenue),
+        placeholder: x.placeholder,
+        hours: groupHours(x),
+        tasksWithoutHours: x.tasks.filter((t) => t.hours === null).length,
+      }))
+    )
+  );
   const already = { accepted: chk.quotation?.status === "accepted", won: chk.deal?.status === "won" };
   if (already.won) warnings.push("The deal is already marked won in Teamleader; that step will be skipped.");
   if (already.accepted) warnings.push("The quotation is already accepted; that step will be skipped.");

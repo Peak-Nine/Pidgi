@@ -94,6 +94,22 @@ One hashtag and one emoji per mode, only at the very start of the message (right
 `<data dir>/modes.json`. Without a tag, board cards only come from an explicit ask ("add this to the
 touchdown agenda", "task for Laura: ..."), never from a sentence that just mentions tasks.
 
+## Hours and the 40% margin (founders only)
+
+Every project keeps at least 40% margin; the internal budget is the rest, turned into hours per task.
+
+- Cost rates live in Render, never in the repo: `PIDGI_COST_RATES` = `email=€ per hour` pairs, comma-separated.
+  The team average (founders left out) is used at launch, when nobody is assigned yet.
+- Launch card: per gate, if the offer's hours at the team average cost more than the internal budget, a
+  warning says what margin is left and how many hours the budget covers. Warning only, the launch still works.
+- Each task's Teamleader estimate is its hours budget (the launch sets it from the offer).
+- `get_project_hours`: per task the budget, hours planned and by whom, hours left, and overruns, plus tracked
+  hours on the project. In a founder's DM also planned cost against the internal budget and the margin.
+  Everyone else gets hours only. Plan mode starts from it.
+- During project setup Pidgi adds an hours-only table to the Notion project page.
+- Not yet: tracked time per task (Teamleader gives it per project here) and costs per gate. Proactive alerts
+  and hard limits are Epic 3.
+
 ## Money stays with the founders
 
 Team members never see budgets, prices, rates, revenue, costs or margins. Code enforces it (`money.ts`), so

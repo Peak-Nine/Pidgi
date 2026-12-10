@@ -40,6 +40,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { gcalEnabled, gcalToolDefs, handleGcalTool } from "./gcal.js";
 import { notionEnabled, notionToolDefs, handleNotionTool } from "./notion.js";
 import { renderShell, gatherDashboardData, gatherFinanceData, dashboardLink, withoutMoney } from "./dashboard.js";
+import { projectHours } from "./hours.js";
+import { INTERNAL_BUDGET_SHARE } from "./dealwon.js";
 import { isFinanceViewer, mayDiscussMoney, isMoneyTool, stripMoneyText, redactMoney, sharedWriteProblem } from "./money.js";
 import { recordUsage, summarizeUsage } from "./usage.js";
 import { saveFormValue, loadFormValue, formsPersistent } from "./formstore.js";
@@ -297,7 +299,9 @@ Setting up a NEW project (when asked to "set up", "spin up", "launch" or "create
 Do these in order. First present the WHOLE plan (channel name, page location, meeting times and attendees, welcome draft) and get an explicit, formal go. A plan is not a go — wait for a clear yes before you create, change, invite, post or book anything.
 1. Load it: teamleader_get_project_v2 (title, customer, start/end, external_budget) and teamleader_get_company (client name). Get the crew from the project assignees and confirm with the user who counts as "the whole team" for onboarding. Always ASK who holds which role (lead, support, design, etc.) and wait for the user to confirm before you state roles anywhere — the Teamleader assignees tell you who is involved, not what their role is. Never assume or invent a person's role.
 2. Slack channel: FIRST call find_slack_channels with the client/program name. If a matching channel already exists, propose reusing it. Either way, make sure the WHOLE crew ends up as members: resolve their Slack IDs with lookup_slack_users (from their emails), then for a NEW channel pass those IDs to create_slack_channel, and for an EXISTING channel invite them with invite_to_slack_channel. Don't assume people are already in the channel — invite them. If a call fails with a permissions error, tell the user the bot still needs the matching scope (channels:manage to invite).
-3. Notion project page. The rich project page (about the client, the proposal context, stakeholders, the deep narrative) is authored by the Cowork skills, NOT by you — do not try to write that content. Your job is to find that page and add your operational pieces to it.
+3. Notion project page: once found, add an hours table from get_project_hours (task, hours budget, who
+   is planned). Hours only, never an amount (the code refuses amounts in Notion).
+   The rich project page (about the client, the proposal context, stakeholders, the deep narrative) is authored by the Cowork skills, NOT by you — do not try to write that content. Your job is to find that page and add your operational pieces to it.
    - FIND it robustly: notion_search the client/program name, then for the likely candidates notion_get_page and check whether the page links to THIS project's Teamleader URL or project id. The matching page is the real one even if it is titled differently (e.g. "old"). Match on the Teamleader link, not just the title.
    - If you find it, REUSE it: add only the pieces below that are missing. Never create a second project page for a project that already has one.
    - If you cannot confidently identify the page, ASK the user for the link instead of creating a new one.
@@ -513,6 +517,19 @@ async function main(): Promise<void> {
     },
   } as any);
   console.log("Project-reservations tool enabled.");
+
+  // Hours budget per task (the Teamleader estimate) against what is planned, and for the founders
+  // in their DM the planned cost against the internal budget (the 40% margin). See hours.ts.
+  anthropicTools.push({
+    name: "get_project_hours",
+    description:
+      "Hours check for ONE project: per task the hours budget (its estimate), hours planned and by whom, hours left, and which tasks are over; plus hours tracked on the whole project. In a founder's DM it also gives planned cost against the internal budget and the expected margin. Use it for 'are we on budget', 'how many hours are left on X', 'can we still add this', before moving or adding planning on a project, and for the hours table on a project's Notion page.",
+    input_schema: {
+      type: "object",
+      properties: { project_id: { type: "string", description: "Teamleader project id" } },
+      required: ["project_id"],
+    },
+  } as any);
 
   // User-scoped reservations across ALL projects, attributed and complete, in code.
   anthropicTools.push({
@@ -766,6 +783,56 @@ async function main(): Promise<void> {
         }
       }
       return { text: JSON.stringify(out), isError: false };
+    }
+    if (name === "get_project_hours") {
+      try {
+        const projectId = String(input?.project_id || "");
+        if (!projectId) return { isError: true, text: "get_project_hours needs project_id." };
+        const minutes = (v: any): number | null => (v == null ? null : typeof v === "number" ? v : typeof v?.value === "number" ? (/sec/i.test(v.unit || "") ? v.value / 60 : /hour/i.test(v.unit || "") ? v.value * 60 : v.value) : null);
+        const proj = (await tlCall("get_project_v2", { id: projectId }))?.data || {};
+        const revenue = Number(proj.external_budget?.amount) || Number(proj.price?.amount) || 0;
+        const users = (await tlCall("list_users", { page_size: 100 }))?.data || [];
+        const emailOf = new Map<string, string>();
+        const names = new Map<string, string>();
+        for (const u of users) if (u.email) {
+          emailOf.set(u.id, String(u.email).toLowerCase());
+          names.set(String(u.email).toLowerCase(), (u.first_name || "").trim() || u.email);
+        }
+        const items: any[] = [];
+        for (let page = 1; page <= 10; page++) {
+          const b = (await tlCall("list_plannable_items", { project_ids: [projectId], page, page_size: 100 }))?.data || [];
+          items.push(...b);
+          if (b.length < 100) break;
+        }
+        const reservations: any[] = [];
+        if (items.length) {
+          for (let page = 1; page <= 25; page++) {
+            const b = (await tlCall("list_reservations", { plannable_item_ids: items.map((i) => i.id), start_date: proj.start_date || "2025-01-01", end_date: proj.end_date || new Date(Date.now() + 400 * 86400000).toISOString().slice(0, 10), page, page_size: 100 }))?.data || [];
+            reservations.push(...b);
+            if (b.length < 100) break;
+          }
+        }
+        const tasks = await Promise.all(
+          items.map(async (it) => {
+            const sid = it.source?.id;
+            let title = it.title || it.source?.title || "";
+            if (!title && sid) {
+              try { title = (await tlCall("get_task", { id: sid }))?.data?.title || ""; } catch { /* untitled */ }
+            }
+            const planned = reservations
+              .filter((r) => r.plannable_item?.id === it.id || (sid && r.source?.id === sid))
+              .map((r) => ({ email: emailOf.get(r.assignee?.id) || null, minutes: minutes(r.duration) || 0 }));
+            return { title: title || "(task)", estimateMin: minutes(it.total_duration), planned };
+          })
+        );
+        const r = projectHours(
+          { revenue, internalBudget: Math.round(revenue * INTERNAL_BUDGET_SHARE), trackedMin: minutes(proj.time_tracked), tasks },
+          { money: !!turn?.money, names }
+        );
+        return { isError: false, text: JSON.stringify({ project: proj.title || projectId, ...r.project, warnings: r.warnings }, null, 2) };
+      } catch (e: any) {
+        return { isError: true, text: `get_project_hours failed: ${e?.message || e}` };
+      }
     }
     if (name === "get_project_reservations") {
       try {
