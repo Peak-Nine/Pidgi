@@ -384,9 +384,9 @@ td.fin-name{text-align:left;font-weight:600;min-width:200px}
     <h2>Project financial health</h2>
     <div class="scroll"><table id="fin"></table></div>
     <div class="legend">
-      <span><i class="health" style="background:#3aa76d"></i>healthy (cost &le; 60% of budget)</span>
-      <span><i class="health" style="background:#e0a82e"></i>watch (60–85%)</span>
-      <span><i class="health" style="background:#d1453b"></i>at risk (&gt;85% or over)</span>
+      <span><i class="health" style="background:#3aa76d"></i>healthy</span>
+      <span><i class="health" style="background:#e0a82e"></i>watch</span>
+      <span><i class="health" style="background:#d1453b"></i>at risk</span>
     </div>
     <p class="note">Cost = each person's planned (booked) hours × their rate. Budget, hours and any Teamleader margin are live from Teamleader; the cost and margin shown here are computed from your rates.</p>
   </div>

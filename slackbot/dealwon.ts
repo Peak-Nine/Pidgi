@@ -4,7 +4,7 @@
  * Same flow as the Cowork "deal-won" skill:
  *   1. mark the quotation accepted and the deal won
  *   2. create the project (customer from the deal), link deal + quotation, assign the owner
- *   3. one group per gate: fixed price = gate revenue, internal budget = 60% of it
+ *   3. one group per gate: fixed price = gate revenue, internal budget = INTERNAL_BUDGET_SHARE of it
  *   4. deliverable tasks with hour estimates inside each group (parent_fixed_price)
  *
  * The model only PROPOSES (tool `propose_project_launch`). Code checks the proposal against
@@ -426,7 +426,7 @@ function groupLine(g: LaunchGroup): string {
   const dates = g.start_date ? ` · ${g.start_date}${g.end_date ? ` → ${g.end_date}` : " → open"}` : "";
   if (g.placeholder) return `*${g.title}*${dates}\nPlaceholder: €0 fixed price, €0 internal budget`;
   const hrs = groupHours(g);
-  const head = `*${g.title}*${dates}\nFixed price ${fmtEur(g.revenue)} · internal budget ${fmtEur(internalBudget(g.revenue))} (60%) · ${g.tasks.length} task(s), ${hrs}h`;
+  const head = `*${g.title}*${dates}\nFixed price ${fmtEur(g.revenue)} · internal budget ${fmtEur(internalBudget(g.revenue))} · ${g.tasks.length} task(s), ${hrs}h`;
   // Slack cuts a section at 3000 characters; list what fits and count the rest, never drop silently.
   const rows = g.tasks.map((t) => `• ${t.title} (${t.hours === null ? "no hours in offer" : `${t.hours}h`})`);
   let out = head;
@@ -613,7 +613,7 @@ export function registerLaunchActions(app: any, deps: LaunchDeps): void {
 export const proposeToolDef = {
   name: "propose_project_launch",
   description:
-    "Deal won → Teamleader project. Checks your proposal against Teamleader (deal, quotation, customer), computes each group's internal budget (60% of its revenue) in code, and posts a card in the Slack thread with a button. NOTHING is written to Teamleader by this call: only the button marks the quotation accepted, the deal won (irreversible) and creates the project, groups and tasks. Pass revenue and hours exactly as the offer or quotation states them; never estimate. Returns either a list of problems to fix, or confirmation that the card is posted.",
+    "Deal won → Teamleader project. Checks your proposal against Teamleader (deal, quotation, customer), computes each group's internal budget in code, and posts a card (in the thread when asked in a DM, otherwise privately in the requester's DM) with a button. NOTHING is written to Teamleader by this call: only the button marks the quotation accepted, the deal won (irreversible) and creates the project, groups and tasks. Pass revenue and hours exactly as the offer or quotation states them; never estimate. Returns either a list of problems to fix, or confirmation that the card is posted.",
   input_schema: {
     type: "object",
     properties: {

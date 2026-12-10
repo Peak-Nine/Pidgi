@@ -76,6 +76,27 @@ npm run build && npm run slackbot         # starts on PORT (default 3000)
 - Write actions are gated by `SLACK_WRITE_ALLOWLIST`. Strongly recommended to set it.
 - Don't paste tokens/secrets into chats or screenshots. Store them only as host env vars.
 
+## Modes
+
+One hashtag and one emoji per mode, only at the very start of the message (right after @Pidgi).
+`#help`, ❓ or "what can you do" lists them, per person: GTD and Launch only show for those who can use them.
+
+| Mode | Tag | Emoji | What it does |
+|---|---|---|---|
+| Ask | none | | Normal questions. Writes only after a go. |
+| Plan | `#plan` | 🗓️ | One draft plan per thread. Code blocks every write until "push the plan". Sticks to the thread. |
+| Coach | `#coach` | 🧭 | One-on-one about your own planning. Code blocks every write. Sticks to the thread. |
+| Task | `#task` | 📌 | A card for a Notion board. |
+| GTD | `#gtd` | 🎙️ | Follow-ups from a recording (plain "GTD" still works). DM only. |
+| Launch | `#launch` | 🚀 | Won deal → Teamleader project. Write list only. |
+
+`#done` switches a sticky mode off, and so does another tag or 12 hours of quiet. Sticky modes are kept in
+`<data dir>/modes.json`. Without a tag, board cards only come from an explicit ask ("add this to the
+touchdown agenda", "task for Laura: ..."), never from a sentence that just mentions tasks.
+
+Budgets are confidential: the overview and the mode texts never mention them, the prompt tells Pidgi never to
+explain how a budget relates to revenue, and the launch card goes to a DM when asked in a channel.
+
 ## Own planning only (self-service)
 
 People on `PLANNING_SELF_SERVICE` (comma-separated emails, default `sankhya@peaknine.studio`) may change
@@ -114,15 +135,16 @@ Same flow as the Cowork `deal-won` skill, from Slack:
    one group per gate, what the client pays per gate, the deliverables and their hours. It copies the
    numbers as written and asks when hours are given in days, when the start date is missing, or when the
    offer and the quotation disagree.
-3. It posts a card in the thread. Code, not the model, works out each gate's internal budget (60% of its
-   revenue, rounded to the euro), checks that the gates add up to the quotation total, and warns when they
+3. It posts a card: in the thread when asked in a DM, otherwise privately in the requester's DM, since the
+   card shows internal budgets. Code, not the model, works out each gate's internal budget (share set in
+   `dealwon.ts`), checks that the gates add up to the quotation total, and warns when they
    don't, when a deliverable has no hours, or when a project for that deal was already made from an earlier card.
 4. **✅ Mark won + create project** (with a confirm step, since winning a deal can't be undone):
    - accepts the quotation and marks the deal won (skipped when Teamleader says that's already done)
    - creates the project for the deal's customer
    - links the deal and the quotation
    - assigns Niels (change with `PIDGI_PROJECT_OWNER_ID`)
-   - creates one group per gate (fixed price = gate revenue, internal budget = 60%) and the deliverable
+   - creates one group per gate (fixed price = gate revenue, plus the internal budget) and the deliverable
      tasks inside them (`parent_fixed_price`, hours as estimate)
    - a gate whose scope is still open becomes a €0 / €0 placeholder with one placeholder task
 5. The card turns into the result with a link to the project. If a step fails, the run stops, the card

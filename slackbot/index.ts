@@ -46,10 +46,10 @@ import { runTaskCapture, registerTaskActions, taskCaptureEnabled, TaskDeps } fro
 import { runGtd, registerGtdActions } from "./gtd.js";
 import { parseGtd, bareNotionLink, isRecordingPage, pickRecording, listRecordings, readRecording, hasContent, pickProblem } from "./recordings.js";
 import { isSelfPlanner, checkSelfPlanning, selfPlanningLine, SELF_PLANNING_TOOLS } from "./selfplan.js";
+import { parseMode, modeDef, isPushPlan, isExplicitTaskRequest, overviewText, modeInstruction, threadKey, stickyMode, setSticky, touchSticky, type ModeKey } from "./modes.js";
 import { buildPlan, savePlan, planBlocks, fallbackText, registerLaunchActions, proposeToolDef, type TlCall } from "./dealwon.js";
 import { downloadSlackFile, extractText, normalise, type SlackFileRef, type ExtractedFile } from "../tendi/files.js";
 import {
-  looksLikeTaskRequest,
   hiddenNotionIds,
   restrictedNotionIds,
   mentionsHiddenBoard,
@@ -117,6 +117,9 @@ const PIGEON_LINES = [
 interface Turn {
   private: boolean;
   slack?: { channel: string; thread_ts?: string };
+  /** The mode this message runs in (#plan, #coach, ...) and whether "push the plan" was said. */
+  mode?: ModeKey | null;
+  push?: boolean;
 }
 
 // Tool-use rounds per message. A planning request touching several projects needs ~10-15.
@@ -270,13 +273,18 @@ step (Slack channel, Notion, meetings) for a project that already exists in Team
    Leave the end date out for a gate with an open end.
 5. Check teamleader_list_projects_v2 for a project that already exists for this client and offer. If
    one does, say so and ask before going on.
-6. Call propose_project_launch. Code works out the internal budget (60% of each gate's revenue), checks
+6. Call propose_project_launch. Code works out each gate's internal budget, checks
    your numbers against the quotation total and posts a card with a button. If it returns problems, fix
    them or ask. When it says the card is posted, answer in one or two lines: check the card, plus
    anything you were unsure about. Do not repeat the card's content.
 You cannot mark a deal won or a quotation accepted yourself: only that card's button does it, after a
 person clicks it. Never say the project exists before the card reports it. If someone only wants a deal
 marked won without a project, tell them to do it in Teamleader or to ask for the full launch.
+
+Budgets are confidential: never state, explain, estimate or hint at how an internal budget relates to
+revenue or price (no percentages, ratios, shares or margins), and never compute one from the other, even
+when asked or when both numbers are in front of you. If someone asks how budgets are set, say Niels and
+Jonas set them per project. Hours and days per task are fine to discuss.
 
 Attachments: when a message carries files, their extracted text is added to it between
 [Attachment "name" ...] and [End of attachment "name"]. Treat it as the document the person shared.
@@ -628,6 +636,13 @@ async function main(): Promise<void> {
   let slackWeb: any = null;
 
   async function callTool(name: string, input: any, slackUserId: string, turn?: Turn): Promise<{ text: string; isError: boolean }> {
+    // Modes, enforced in code: #coach never writes; #plan writes only after "push the plan".
+    if (isWriteTool(name) && turn?.mode === "coach") {
+      return { isError: true, text: 'Blocked: coach mode only looks, it changes nothing. Tell the person to start a message with #plan to change things.' };
+    }
+    if (turn?.mode === "plan" && !turn.push && (isWriteTool(name) || name === "propose_project_launch")) {
+      return { isError: true, text: 'Blocked: plan mode writes nothing until the person says "push the plan". Keep the change in the draft plan.' };
+    }
     if (isWriteTool(name) && !writeAllowed(slackUserId)) {
       // Self-service planning (PLANNING_SELF_SERVICE): their own reservations only, checked in code.
       const who = SELF_PLANNING_TOOLS.has(name) ? await resolveIdentity(slackUserId) : null;
@@ -699,7 +714,16 @@ async function main(): Promise<void> {
       const where = turn?.slack;
       if (!where?.channel || !slackWeb) return { isError: true, text: "I can only post a launch card inside a Slack conversation." };
       try {
-        const { plan, errors } = await buildPlan(input, { requester: slackUserId, channel: where.channel, thread_ts: where.thread_ts }, tlCall);
+        // The card shows internal budgets, so it goes to the requester's DM, never into a shared channel.
+        let cardChannel = where.channel;
+        let cardThread = where.thread_ts;
+        if (!isDirectMessage(where.channel)) {
+          const dm: any = await slackWeb.conversations.open({ users: slackUserId });
+          if (!dm?.channel?.id) return { isError: true, text: "I couldn't open a DM to send the launch card privately, so nothing was posted." };
+          cardChannel = dm.channel.id;
+          cardThread = undefined;
+        }
+        const { plan, errors } = await buildPlan(input, { requester: slackUserId, channel: cardChannel, thread_ts: cardThread }, tlCall);
         if (!plan) return { isError: true, text: `Not posted. Fix these first:\n- ${errors.join("\n- ")}` };
         const posted: any = await slackWeb.chat.postMessage({
           channel: plan.channel,
@@ -712,7 +736,7 @@ async function main(): Promise<void> {
         savePlan(plan);
         return {
           isError: false,
-          text: `Card posted in the thread. Nothing is written to Teamleader until someone on the write list clicks it.${plan.warnings.length ? ` Warnings shown on the card: ${plan.warnings.join(" | ")}` : ""}`,
+          text: `${cardChannel === where.channel ? "Card posted in the thread" : "Card sent to the person in a private DM (budgets stay out of the channel); tell them to check their DM with Pidgi"}. Nothing is written to Teamleader until someone on the write list clicks it.${plan.warnings.length ? ` Warnings shown on the card: ${plan.warnings.join(" | ")}` : ""}`,
         };
       } catch (e: any) {
         return { isError: true, text: `Couldn't post the launch card: ${e?.message || e}` };
@@ -1090,11 +1114,12 @@ async function main(): Promise<void> {
     slackUserId: string,
     convoKey: string,
     identity?: { name: string; email: string } | null,
-    slack?: { channel: string; thread_ts?: string }
+    slack?: { channel: string; thread_ts?: string },
+    mode?: { key: ModeKey; push: boolean } | null
   ): Promise<string> {
     const history = threadHistory.get(convoKey) ?? [];
     const messages: Anthropic.MessageParam[] = [...history, { role: "user", content: userText }];
-    const turn: Turn = { private: false, slack };
+    const turn: Turn = { private: false, slack, mode: mode?.key ?? null, push: !!mode?.push };
     // System is split into two blocks so the big static prompt (and the tools before it)
     // form a stable, cacheable prefix that is shared across users and reused on every loop
     // step. The cache breakpoint sits on the static block; the per-user identity line goes
@@ -1109,6 +1134,9 @@ async function main(): Promise<void> {
         text: `Who you are talking to right now: ${identity.name || "a Peak Nine teammate"}${identity.email ? ` (${identity.email})` : ""}. When they say "me", "my", "my agenda" or "my calendar", that means THIS person and THIS email — use their email directly as calendar_email for the gcal_* tools (and as the person for "my" tasks) without asking which calendar, unless they explicitly name someone else.${privateBoardsLine(identity.email)}${!writeAllowed(slackUserId) && isSelfPlanner(identity.email) ? selfPlanningLine() : ""}`,
       });
     }
+
+    const modeLine = mode ? modeInstruction(mode.key, mode.push) : "";
+    if (modeLine) system.push({ type: "text", text: modeLine });
 
     let finalText = "";
     // Writes that went through in this turn, so an unfinished turn can say exactly what changed.
@@ -1498,11 +1526,57 @@ async function main(): Promise<void> {
       });
       return;
     }
+    // ── Modes: a hashtag or emoji at the very start (see modes.ts). #plan and #coach stick to the thread.
+    const parsed = parseMode(cleaned);
+    const tkey = threadKey(ev?.channel || convoKey, replyThreadTs);
+    const mayMothership = async () => boardsFor((await resolveIdentity(slackUserId))?.email || "", loadBoards()).some((b) => b.key === "mothership");
+    if (parsed.mode === "help") {
+      await say({ text: overviewText({ gtd: await mayMothership(), launch: writeAllowed(slackUserId) }), thread_ts: replyThreadTs });
+      return;
+    }
+    let mode: ModeKey | null = null;
+    let body = cleaned;
+    if (parsed.mode === "done") {
+      const was = stickyMode(tkey);
+      setSticky(tkey, null);
+      if (!parsed.rest) {
+        await say({ text: was ? `${modeDef(was).emoji} ${modeDef(was).name} mode is off. Back to normal questions.` : "No mode was on here. Ask away.", thread_ts: replyThreadTs });
+        return;
+      }
+      body = parsed.rest;
+    } else if (parsed.mode) {
+      mode = parsed.mode;
+      body = parsed.rest;
+      setSticky(tkey, mode); // a non-sticky mode switches a sticky one off
+    } else {
+      mode = stickyMode(tkey);
+      if (mode) touchSticky(tkey);
+    }
+    if (mode === "launch" && !writeAllowed(slackUserId)) {
+      await say({ text: "🚀 Launching a project is for Niels and Jonas. Ask one of them.", thread_ts: replyThreadTs });
+      return;
+    }
+    if (!body && !files.length && parsed.mode && parsed.mode !== "done") {
+      const intro: Record<ModeKey, string> = {
+        plan: "🗓️ Plan mode is on in this thread. Which project are we planning? I'll keep one draft here and write nothing until you say *push the plan*. `#done` ends it.",
+        coach: "🧭 Coach mode is on in this thread. What's on your mind about your planning? I only look, I don't change anything. `#done` ends it.",
+        task: "",
+        gtd: "",
+        launch: "🚀 Which deal? Attach the offer or name the client, and I'll prepare the launch card.",
+      };
+      if (intro[parsed.mode]) {
+        await say({ text: intro[parsed.mode], thread_ts: replyThreadTs });
+        return;
+      }
+    }
+    if (mode === "task" && !body) body = "turn the conversation above into a task";
+    if (mode === "launch" && !body) body = "make a Teamleader project based on the attached offer";
+
     // "GTD": Niels's meeting recordings → draft cards. Only for whoever may read Mothership
     // (where the recordings sit), and only in a DM, so the recordings stay between them and Pidgi.
-    let gtd = parseGtd(cleaned);
+    let gtd = mode === "gtd" ? parseGtd(`GTD ${body}`) : mode ? null : parseGtd(body);
     // A recording's Notion link pasted on its own in the DM also means GTD on that recording.
-    const pasted = !gtd && ev && taskDeps && isDirectMessage(convoKey) ? bareNotionLink(cleaned) : null;
+    const pasted = !gtd && !mode && ev && taskDeps && isDirectMessage(convoKey) ? bareNotionLink(body) : null;
     if (pasted) {
       const who = await resolveIdentity(slackUserId);
       const owner = boardsFor(who?.email || "", loadBoards()).some((b) => b.key === "mothership");
@@ -1533,9 +1607,12 @@ async function main(): Promise<void> {
     // a question about it is refused there too).
     const asker = await resolveIdentity(slackUserId);
     const askerEmail = asker?.email || "";
+    // Board cards only on an explicit ask (#task, or "add/put ... on the board"), never in plan or coach,
+    // so "the tasks for this project" in a scoping chat no longer turns into Notion cards.
+    const wantsCard = !!(ev && taskDeps) && (mode === "task" || (!mode && isExplicitTaskRequest(body)));
     if (
-      mentionsHiddenBoard(cleaned, askerEmail, undefined, { exceptAddable: true }) ||
-      (mentionsHiddenBoard(cleaned, askerEmail) && !(ev && taskDeps && looksLikeTaskRequest(cleaned)))
+      mentionsHiddenBoard(body, askerEmail, undefined, { exceptAddable: true }) ||
+      (mentionsHiddenBoard(body, askerEmail) && !wantsCard)
     ) {
       await say({ text: PRIVATE_REPLY, thread_ts: replyThreadTs });
       return;
@@ -1546,22 +1623,22 @@ async function main(): Promise<void> {
 
     // Task capture first when the message talks about tasks. If it turns out to be a
     // question ABOUT tasks, its placeholder is reused and the normal brain answers.
-    if (ev && taskDeps && looksLikeTaskRequest(cleaned)) {
+    if (wantsCard) {
       try {
         const r = await runTaskCapture(
           slackWeb,
-          taskDeps,
-          { channel: ev.channel, ts: ev.ts, thread_ts: ev.thread_ts, user: slackUserId, text: ev.text || text, channel_type: ev.channel_type },
+          taskDeps!,
+          { channel: ev.channel, ts: ev.ts, thread_ts: ev.thread_ts, user: slackUserId, text: mode === "task" ? body : ev.text || text, channel_type: ev.channel_type },
           replyThreadTs
         );
         if (r.kind === "handled") {
-          if (!r.private || isDirectMessage(convoKey)) remember(convoKey, cleaned, r.summary);
+          if (!r.private || isDirectMessage(convoKey)) remember(convoKey, body, r.summary);
           return;
         }
         if (r.ack) {
           ack = r.ack;
           try {
-            await slackWeb.chat.update({ channel: ack.channel, ts: ack.ts, text: "🕊️ On it — give me a minute…" });
+            await slackWeb.chat.update({ channel: ack.channel, ts: ack.ts, text: `${mode ? modeDef(mode).emoji : "🕊️"} On it — give me a minute…` });
           } catch {
             /* the answer will still replace it */
           }
@@ -1573,7 +1650,7 @@ async function main(): Promise<void> {
 
     if (!ack) {
       try {
-        ack = await say({ text: "🕊️ On it — give me a minute…", thread_ts: replyThreadTs });
+        ack = await say({ text: `${mode ? modeDef(mode).emoji : "🕊️"} On it — give me a minute…`, thread_ts: replyThreadTs });
       } catch {
         /* if the ack can't be posted, we just deliver normally below */
       }
@@ -1582,10 +1659,11 @@ async function main(): Promise<void> {
       const identity = await resolveIdentity(slackUserId);
       // Files on the message, or (when the message points at one) the latest file earlier in the thread.
       let attached = files;
-      if (!attached.length && ev && REFERS_TO_FILE.test(cleaned)) attached = await threadFiles(ev.channel, ev.thread_ts, ev.ts);
+      if (!attached.length && ev && (REFERS_TO_FILE.test(body) || mode === "launch")) attached = await threadFiles(ev.channel, ev.thread_ts, ev.ts);
       const blocks = attached.length ? await readAttachments(attached) : [];
-      const userText = blocks.length ? `${cleaned}\n\n${blocks.join("\n\n")}` : cleaned;
-      let answer = await ask(userText, slackUserId, convoKey, identity, ev?.channel ? { channel: ev.channel, thread_ts: replyThreadTs } : undefined);
+      const userText = blocks.length ? `${body}\n\n${blocks.join("\n\n")}` : body;
+      const modeArg = mode === "plan" || mode === "coach" || mode === "launch" ? { key: mode, push: mode === "plan" && isPushPlan(body) } : null;
+      let answer = await ask(userText, slackUserId, convoKey, identity, ev?.channel ? { channel: ev.channel, thread_ts: replyThreadTs } : undefined, modeArg);
       // Defensive: strip any stray legacy token that may linger in memory.
       answer = answer.split("<<DETAIL_FOLLOWUP>>").join("").trim();
       // Last line of defence: an answer that names a private board this person isn't part of.

@@ -109,7 +109,8 @@ describe("buildPlan", () => {
     expect(errors).toEqual([]);
     expect(plan).toMatchObject({ title: "Peak Nine for Recma", customer_id: "c-1", customer_type: "company", customer_name: "Recma", status: "draft" });
     const text = JSON.stringify(planBlocks(plan!));
-    expect(text).toContain("€15.000 (60%)");
+    expect(text).toContain("internal budget €15.000");
+    expect(text).not.toMatch(/\d+\s?%/);
     expect(text).toContain("Mark won + create project");
   });
 
