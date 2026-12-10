@@ -20,6 +20,7 @@
  */
 import Anthropic from "@anthropic-ai/sdk";
 import { notionClient, notionDataSourceClient } from "./notion.js";
+import { redactMoney, isFinanceViewer } from "./money.js";
 import { recordUsage } from "./usage.js";
 import {
   A,
@@ -471,10 +472,12 @@ export async function runTaskCapture(client: any, deps: TaskDeps, ev: TaskEvent,
   const touchedPrivate = result.tasks.some((t) => isRestrictedBoard(boardOf(boards, t.board)));
   for (let i = 0; i < result.tasks.length; i++) {
     const t = result.tasks[i];
+    // Outside a DM the draft card is read by the channel: no amounts in it.
+    const inDm = /^D/.test(String(ev.channel || ""));
     const d: DraftPayload = {
       v: 1,
-      t: t.title,
-      c: t.context,
+      t: inDm ? t.title : redactMoney(t.title),
+      c: inDm ? t.context : redactMoney(t.context || ""),
       u: t.urls,
       s: g.sourceLink,
       q: ev.user,
@@ -508,6 +511,9 @@ export async function runTaskCapture(client: any, deps: TaskDeps, ev: TaskEvent,
 export async function writeDraft(client: any, configured: TaskBoard, d: DraftPayload): Promise<{ page: any; project: string | null; people: string[]; notes: string[] }> {
   // Check the columns against the live board right before writing (fresh read: a renamed
   // column must not wait for the cache to expire).
+  // No amounts on a board the team can read; only a board kept to the founders may hold them.
+  const foundersOnly = !!configured.restrictedTo?.length && configured.restrictedTo.every((e) => isFinanceViewer(e));
+  if (!foundersOnly) d = { ...d, t: redactMoney(d.t), c: redactMoney(d.c || "") };
   const fitted = fitFieldsToSchema(configured, (await boardSchema(configured, true)).types);
   const board = fitted.board;
   const notes: string[] = [...fitted.notes];

@@ -39,7 +39,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { gcalEnabled, gcalToolDefs, handleGcalTool } from "./gcal.js";
 import { notionEnabled, notionToolDefs, handleNotionTool } from "./notion.js";
-import { renderShell, gatherDashboardData, gatherFinanceData, dashboardLink } from "./dashboard.js";
+import { renderShell, gatherDashboardData, gatherFinanceData, dashboardLink, withoutMoney } from "./dashboard.js";
+import { isFinanceViewer, mayDiscussMoney, isMoneyTool, stripMoneyText, redactMoney, sharedWriteProblem } from "./money.js";
 import { recordUsage, summarizeUsage } from "./usage.js";
 import { saveFormValue, loadFormValue, formsPersistent } from "./formstore.js";
 import { runTaskCapture, registerTaskActions, taskCaptureEnabled, TaskDeps } from "./tasks.js";
@@ -120,6 +121,8 @@ interface Turn {
   /** The mode this message runs in (#plan, #coach, ...) and whether "push the plan" was said. */
   mode?: ModeKey | null;
   push?: boolean;
+  /** Money (budgets, prices, rates) is only on for Niels and Jonas in their DM. See money.ts. */
+  money?: boolean;
 }
 
 // Tool-use rounds per message. A planning request touching several projects needs ~10-15.
@@ -328,11 +331,12 @@ Accuracy:
 - Durations from the planning tools are in minutes; convert to hours when you present them.
 - For revenue vs cost: revenue is the project external budget. Cost depends on internal hourly
   rates that are NOT in Teamleader, so do not compute cost unless the user gives you the rates.
-- Budgets, prices, fixed prices, revenue and internal cost are CONFIDENTIAL to Niels and Jonas.
-  NEVER write any such figure into a Slack message, a Notion page, or any other shared artifact.
-  You may READ a budget to make an internal decision (e.g. the €10k weekly-sync rule), and you may
-  state a figure only when Niels or Jonas asks for it directly in chat. Keep Slack and Notion
-  budget-free (mention a threshold like "above the weekly-sync line" instead of the amount).
+- Budgets, prices, fixed prices, rates, revenue, internal cost and margins are CONFIDENTIAL to Niels
+  and Jonas. Team members must never learn them, not even roughly. NEVER write any such figure into a
+  Slack message, a Notion page, a calendar invite, a Teamleader task text or any other shared place,
+  whoever asks. Mention a threshold like "above the weekly-sync line" instead of the amount. You may
+  state a figure only in Niels's or Jonas's DM with you; the code tells you per message whether money
+  is on, hides it from your tools when it is off, and refuses shared writes that contain an amount.
 - Formal go before any change: NEVER create, change, delete, send, post, invite or book anything
   (Teamleader records or reservations, Notion pages or databases, Google Calendar events or invites,
   Slack channels, messages or bookmarks) until the user gives an explicit, formal go for that
@@ -643,6 +647,12 @@ async function main(): Promise<void> {
     if (turn?.mode === "plan" && !turn.push && (isWriteTool(name) || name === "propose_project_launch")) {
       return { isError: true, text: 'Blocked: plan mode writes nothing until the person says "push the plan". Keep the change in the draft plan.' };
     }
+    // Money: no money tools outside a founder DM, and never an amount in a shared place.
+    if (!turn?.money && isMoneyTool(name)) {
+      return { isError: true, text: "Blocked: deals, quotations, invoices and other money matters are only for Niels and Jonas, in their DM with Pidgi. Answer without them and don't mention amounts." };
+    }
+    const moneyProblem = sharedWriteProblem(name, input);
+    if (moneyProblem) return { isError: true, text: `Blocked: ${moneyProblem}` };
     if (isWriteTool(name) && !writeAllowed(slackUserId)) {
       // Self-service planning (PLANNING_SELF_SERVICE): their own reservations only, checked in code.
       const who = SELF_PLANNING_TOOLS.has(name) ? await resolveIdentity(slackUserId) : null;
@@ -661,7 +671,7 @@ async function main(): Promise<void> {
       }
     }
     if (name === "get_dashboard_link") {
-      return { text: dashboardLink(), isError: false };
+      return { text: dashboardLink(!!turn?.money), isError: false };
     }
     if (name === "read_recording") {
       // Same circle as GTD: whoever may read Mothership (where Recordings sits), and only in a DM.
@@ -708,22 +718,13 @@ async function main(): Promise<void> {
       }
     }
     if (name === "propose_project_launch") {
-      if (!writeAllowed(slackUserId)) {
-        return { isError: true, text: "Blocked: only people on Pidgi's write list can launch a project. Ask Niels." };
+      if (!writeAllowed(slackUserId) || !turn?.money) {
+        return { isError: true, text: "Blocked: a launch card shows money, so it only works for Niels and Jonas, in their DM with Pidgi." };
       }
       const where = turn?.slack;
       if (!where?.channel || !slackWeb) return { isError: true, text: "I can only post a launch card inside a Slack conversation." };
       try {
-        // The card shows internal budgets, so it goes to the requester's DM, never into a shared channel.
-        let cardChannel = where.channel;
-        let cardThread = where.thread_ts;
-        if (!isDirectMessage(where.channel)) {
-          const dm: any = await slackWeb.conversations.open({ users: slackUserId });
-          if (!dm?.channel?.id) return { isError: true, text: "I couldn't open a DM to send the launch card privately, so nothing was posted." };
-          cardChannel = dm.channel.id;
-          cardThread = undefined;
-        }
-        const { plan, errors } = await buildPlan(input, { requester: slackUserId, channel: cardChannel, thread_ts: cardThread }, tlCall);
+        const { plan, errors } = await buildPlan(input, { requester: slackUserId, channel: where.channel, thread_ts: where.thread_ts }, tlCall);
         if (!plan) return { isError: true, text: `Not posted. Fix these first:\n- ${errors.join("\n- ")}` };
         const posted: any = await slackWeb.chat.postMessage({
           channel: plan.channel,
@@ -736,7 +737,7 @@ async function main(): Promise<void> {
         savePlan(plan);
         return {
           isError: false,
-          text: `${cardChannel === where.channel ? "Card posted in the thread" : "Card sent to the person in a private DM (budgets stay out of the channel); tell them to check their DM with Pidgi"}. Nothing is written to Teamleader until someone on the write list clicks it.${plan.warnings.length ? ` Warnings shown on the card: ${plan.warnings.join(" | ")}` : ""}`,
+          text: `Card posted in the DM. Nothing is written to Teamleader until someone on the write list clicks it.${plan.warnings.length ? ` Warnings shown on the card: ${plan.warnings.join(" | ")}` : ""}`,
         };
       } catch (e: any) {
         return { isError: true, text: `Couldn't post the launch card: ${e?.message || e}` };
@@ -1119,7 +1120,7 @@ async function main(): Promise<void> {
   ): Promise<string> {
     const history = threadHistory.get(convoKey) ?? [];
     const messages: Anthropic.MessageParam[] = [...history, { role: "user", content: userText }];
-    const turn: Turn = { private: false, slack, mode: mode?.key ?? null, push: !!mode?.push };
+    const turn: Turn = { private: false, slack, mode: mode?.key ?? null, push: !!mode?.push, money: mayDiscussMoney(identity?.email, slack?.channel) };
     // System is split into two blocks so the big static prompt (and the tools before it)
     // form a stable, cacheable prefix that is shared across users and reused on every loop
     // step. The cache breakpoint sits on the static block; the per-user identity line goes
@@ -1137,6 +1138,12 @@ async function main(): Promise<void> {
 
     const modeLine = mode ? modeInstruction(mode.key, mode.push) : "";
     if (modeLine) system.push({ type: "text", text: modeLine });
+    system.push({
+      type: "text",
+      text: turn.money
+        ? "Money is ON in this conversation (a founder's DM): you may discuss budgets, prices and rates here, but still never write them anywhere the team can read."
+        : "Money is OFF in this conversation: budgets, prices, rates, revenue, costs and margins are hidden from your tools and must not appear in your answer, not even as an estimate, ratio or hint. If asked, say that's something Niels and Jonas handle.",
+    });
 
     let finalText = "";
     // Writes that went through in this turn, so an unfinished turn can say exactly what changed.
@@ -1176,6 +1183,7 @@ async function main(): Promise<void> {
               out = { isError: true, text: `Tool ${block.name} did not finish: ${e?.message || e}` };
             }
             if (!out.isError && isWriteTool(block.name)) writes.push(block.name);
+            if (!turn.money) out = { ...out, text: stripMoneyText(out.text) };
             toolResults.push({
               type: "tool_result",
               tool_use_id: block.id,
@@ -1317,10 +1325,16 @@ async function main(): Promise<void> {
   }
 
   // Dashbird 🐦 — interactive live dashboard.
+  // DASHBOARD_KEY: the team's key, planning only. DASHBOARD_FINANCE_KEY: founders, adds the money.
+  const financeKey = (req: any) => !!process.env.DASHBOARD_FINANCE_KEY && req.query.key === process.env.DASHBOARD_FINANCE_KEY;
   function dashKeyOk(req: any, res: any): boolean {
     const key = process.env.DASHBOARD_KEY;
     if (!key) { res.status(404).send("Dashboard disabled (set DASHBOARD_KEY)."); return false; }
-    if (req.query.key !== key) { res.status(401).send("Unauthorized"); return false; }
+    if (req.query.key !== key && !financeKey(req)) { res.status(401).send("Unauthorized"); return false; }
+    return true;
+  }
+  function financeKeyOk(req: any, res: any): boolean {
+    if (!financeKey(req)) { res.status(403).send("Not available."); return false; }
     return true;
   }
 
@@ -1328,7 +1342,7 @@ async function main(): Promise<void> {
   receiver.router.get("/dashboard", (req: any, res: any) => {
     if (!dashKeyOk(req, res)) return;
     res.setHeader("Content-Type", "text/html; charset=utf-8");
-    res.send(renderShell());
+    res.send(renderShell(financeKey(req)));
   });
 
   // Live JSON for the selected window.
@@ -1339,7 +1353,7 @@ async function main(): Promise<void> {
       const start = typeof req.query.start === "string" ? req.query.start : undefined;
       const data = await gatherDashboardData(mcp, start, weeks);
       res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.json(data);
+      res.json(financeKey(req) ? data : withoutMoney(data));
     } catch (e: any) {
       res.status(500).json({ error: e?.message || String(e) });
     }
@@ -1347,7 +1361,7 @@ async function main(): Promise<void> {
 
   // Per-project finance for the Project finance tab (loaded on demand).
   receiver.router.get("/dashboard/finance", async (req: any, res: any) => {
-    if (!dashKeyOk(req, res)) return;
+    if (!financeKeyOk(req, res)) return;
     try {
       const data = await gatherFinanceData(mcp);
       res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -1359,7 +1373,7 @@ async function main(): Promise<void> {
 
   // Pidgi API cost + prompt-caching savings (lifetime / day / week), for the finance tab.
   receiver.router.get("/dashboard/usage", (req: any, res: any) => {
-    if (!dashKeyOk(req, res)) return;
+    if (!financeKeyOk(req, res)) return;
     try {
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       res.json(summarizeUsage());
@@ -1531,7 +1545,8 @@ async function main(): Promise<void> {
     const tkey = threadKey(ev?.channel || convoKey, replyThreadTs);
     const mayMothership = async () => boardsFor((await resolveIdentity(slackUserId))?.email || "", loadBoards()).some((b) => b.key === "mothership");
     if (parsed.mode === "help") {
-      await say({ text: overviewText({ gtd: await mayMothership(), launch: writeAllowed(slackUserId) }), thread_ts: replyThreadTs });
+      const me = await resolveIdentity(slackUserId);
+      await say({ text: overviewText({ gtd: await mayMothership(), launch: writeAllowed(slackUserId) && isFinanceViewer(me?.email) }), thread_ts: replyThreadTs });
       return;
     }
     let mode: ModeKey | null = null;
@@ -1552,9 +1567,16 @@ async function main(): Promise<void> {
       mode = stickyMode(tkey);
       if (mode) touchSticky(tkey);
     }
-    if (mode === "launch" && !writeAllowed(slackUserId)) {
-      await say({ text: "🚀 Launching a project is for Niels and Jonas. Ask one of them.", thread_ts: replyThreadTs });
-      return;
+    if (mode === "launch") {
+      const me = await resolveIdentity(slackUserId);
+      if (!writeAllowed(slackUserId) || !isFinanceViewer(me?.email)) {
+        await say({ text: "🚀 Launching a project is for Niels and Jonas. Ask one of them.", thread_ts: replyThreadTs });
+        return;
+      }
+      if (!isDirectMessage(ev?.channel || convoKey)) {
+        await say({ text: "🚀 Let's do the launch in our DM: the card shows the money side, and that stays out of channels.", thread_ts: replyThreadTs });
+        return;
+      }
     }
     if (!body && !files.length && parsed.mode && parsed.mode !== "done") {
       const intro: Record<ModeKey, string> = {
@@ -1668,6 +1690,8 @@ async function main(): Promise<void> {
       answer = answer.split("<<DETAIL_FOLLOWUP>>").join("").trim();
       // Last line of defence: an answer that names a private board this person isn't part of.
       answer = scrubPrivate(answer, identity?.email || "");
+      // And for money: outside a founder's DM, no amount leaves Pidgi, whatever the model wrote.
+      if (!mayDiscussMoney(identity?.email, ev?.channel || convoKey)) answer = redactMoney(answer);
       await deliver(say, ack, answer, replyThreadTs);
     } catch (e: any) {
       const msg = `Something went wrong: ${e?.message || e}`;
