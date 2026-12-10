@@ -76,6 +76,48 @@ npm run build && npm run slackbot         # starts on PORT (default 3000)
 - Write actions are gated by `SLACK_WRITE_ALLOWLIST`. Strongly recommended to set it.
 - Don't paste tokens/secrets into chats or screenshots. Store them only as host env vars.
 
+## Modes
+
+One hashtag and one emoji per mode, only at the very start of the message (right after @Pidgi).
+`#help`, ❓ or "what can you do" lists them, per person: GTD and Launch only show for those who can use them.
+
+| Mode | Tag | Emoji | What it does |
+|---|---|---|---|
+| Ask | none | | Normal questions. Writes only after a go. |
+| Plan | `#plan` | 🗓️ | One draft plan per thread. Code blocks every write until "push the plan". Sticks to the thread. |
+| Coach | `#coach` | 🧭 | One-on-one about your own planning. Code blocks every write. Sticks to the thread. |
+| Task | `#task` | 📌 | A card for a Notion board. |
+| GTD | `#gtd` | 🎙️ | Follow-ups from a recording (plain "GTD" still works). DM only. |
+| Launch | `#launch` | 🚀 | Won deal → Teamleader project. Write list only. |
+
+`#done` switches a sticky mode off, and so does another tag or 12 hours of quiet. Sticky modes are kept in
+`<data dir>/modes.json`. Without a tag, board cards only come from an explicit ask ("add this to the
+touchdown agenda", "task for Laura: ..."), never from a sentence that just mentions tasks.
+
+## Money stays with the founders
+
+Team members never see budgets, prices, rates, revenue, costs or margins. Code enforces it (`money.ts`), so
+it doesn't depend on the model behaving:
+
+- Money is only on for `FINANCE_VIEWERS` (default niels@ and jonas@peaknine.studio), and only in their DM with
+  Pidgi. Everywhere else, including a founder asking in a channel:
+  - Teamleader money tools (deals, quotations, invoices, products, ...) are refused.
+  - Money fields (`{amount, currency}` objects, and fields named budget, price, rate, margin, cost, ...) are
+    stripped from every other tool result before the model sees it.
+  - Amounts are blanked out of the final answer ("€ (hidden)"), whatever the model wrote.
+- Writes to places the team reads (Notion, Slack posts, channel names, bookmarks, calendar invites, Teamleader
+  task and note texts) are refused when they contain an amount, also for the founders. Teamleader's own
+  budget fields are not touched by this: that's where budgets belong.
+- Task and GTD cards: amounts are blanked from drafts posted in channels, and from anything written to a
+  board that isn't kept to the founders only.
+- `#launch` only works for the founders, in their DM. `#help` hides it for everyone else.
+- Dashboard: `DASHBOARD_KEY` is the team's key and shows planning only; the revenue fields are removed from
+  its data. `DASHBOARD_FINANCE_KEY` (set it to a different secret) opens the Project finance tab and API cost.
+  Without it there is no finance view. Pidgi only hands out the finance link in a founder's DM.
+
+What code can't cover: people who can open the projects, deals or invoices in Teamleader itself, or read this
+repository, can still see the money there.
+
 ## Own planning only (self-service)
 
 People on `PLANNING_SELF_SERVICE` (comma-separated emails, default `sankhya@peaknine.studio`) may change
@@ -114,15 +156,16 @@ Same flow as the Cowork `deal-won` skill, from Slack:
    one group per gate, what the client pays per gate, the deliverables and their hours. It copies the
    numbers as written and asks when hours are given in days, when the start date is missing, or when the
    offer and the quotation disagree.
-3. It posts a card in the thread. Code, not the model, works out each gate's internal budget (60% of its
-   revenue, rounded to the euro), checks that the gates add up to the quotation total, and warns when they
+3. It posts a card in the DM (launching only works for Niels and Jonas, in their DM with Pidgi, since the
+   card shows money). Code, not the model, works out each gate's internal budget (share set in
+   `dealwon.ts`), checks that the gates add up to the quotation total, and warns when they
    don't, when a deliverable has no hours, or when a project for that deal was already made from an earlier card.
 4. **✅ Mark won + create project** (with a confirm step, since winning a deal can't be undone):
    - accepts the quotation and marks the deal won (skipped when Teamleader says that's already done)
    - creates the project for the deal's customer
    - links the deal and the quotation
    - assigns Niels (change with `PIDGI_PROJECT_OWNER_ID`)
-   - creates one group per gate (fixed price = gate revenue, internal budget = 60%) and the deliverable
+   - creates one group per gate (fixed price = gate revenue, plus the internal budget) and the deliverable
      tasks inside them (`parent_fixed_price`, hours as estimate)
    - a gate whose scope is still open becomes a €0 / €0 placeholder with one placeholder task
 5. The card turns into the result with a link to the project. If a step fails, the run stops, the card

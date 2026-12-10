@@ -1,7 +1,9 @@
 /**
  * Dashbird 🐦 — live planning dashboard served by the bot.
  *
- * Two routes (wired in index.ts), both protected by DASHBOARD_KEY:
+ * Routes (wired in index.ts). DASHBOARD_KEY opens planning only, with every money field removed.
+ * DASHBOARD_FINANCE_KEY (founders only) also opens the Project finance tab and the revenue fields.
+ * Without DASHBOARD_FINANCE_KEY there is no finance view at all.
  *   GET /dashboard?key=...            -> the HTML shell + client JS (renderShell)
  *   GET /dashboard/data?key=...&weeks=&start=  -> live JSON (gatherDashboardData)
  *
@@ -281,7 +283,13 @@ export async function gatherFinanceData(mcp: any): Promise<any> {
 }
 
 /** The static HTML shell + client JS. No server data is interpolated here. */
-export function renderShell(): string {
+/** Planning data for the team: the same, minus every money field. */
+export function withoutMoney(data: any): any {
+  if (!data || !Array.isArray(data.projects)) return data;
+  return { ...data, projects: data.projects.map(({ revenue, spent, remaining, marginPct, ...rest }: any) => rest) };
+}
+
+export function renderShell(finance = false): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dashbird 🐦 — Peak Nine planning</title>
@@ -343,7 +351,7 @@ td.fin-name{text-align:left;font-weight:600;min-width:200px}
 
 <div class="tabs">
   <button id="tab-plan" class="tab on">Planning</button>
-  <button id="tab-fin" class="tab">Project finance</button>
+  <button id="tab-fin" class="tab"${finance ? "" : ' style="display:none"'}>Project finance</button>
 </div>
 
 <div id="pane-plan">
@@ -384,9 +392,9 @@ td.fin-name{text-align:left;font-weight:600;min-width:200px}
     <h2>Project financial health</h2>
     <div class="scroll"><table id="fin"></table></div>
     <div class="legend">
-      <span><i class="health" style="background:#3aa76d"></i>healthy (cost &le; 60% of budget)</span>
-      <span><i class="health" style="background:#e0a82e"></i>watch (60–85%)</span>
-      <span><i class="health" style="background:#d1453b"></i>at risk (&gt;85% or over)</span>
+      <span><i class="health" style="background:#3aa76d"></i>healthy</span>
+      <span><i class="health" style="background:#e0a82e"></i>watch</span>
+      <span><i class="health" style="background:#d1453b"></i>at risk</span>
     </div>
     <p class="note">Cost = each person's planned (booked) hours × their rate. Budget, hours and any Teamleader margin are live from Teamleader; the cost and margin shown here are computed from your rates.</p>
   </div>
@@ -671,9 +679,9 @@ td.fin-name{text-align:left;font-weight:600;min-width:200px}
 </body></html>`;
 }
 
-export function dashboardLink(): string {
+export function dashboardLink(finance = false): string {
   const base = process.env.PUBLIC_BASE_URL || "";
-  const key = process.env.DASHBOARD_KEY || "";
+  const key = (finance && process.env.DASHBOARD_FINANCE_KEY) || process.env.DASHBOARD_KEY || "";
   if (!base || !key) return "Dashboard not configured (set PUBLIC_BASE_URL and DASHBOARD_KEY).";
   return `${base.replace(/\/$/, "")}/dashboard?key=${encodeURIComponent(key)}`;
 }
