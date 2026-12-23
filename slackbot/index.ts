@@ -378,7 +378,8 @@ Empty results and "none":
 - Because get_user_reservations / get_project_reservations return the complete set, trust their
   count: if a project or block is absent, it truly is not planned. Do not say "none/zero" off any
   other method.
-- Never plan more hours on a task than its estimate, for anyone, founders included. Before you
+- Never plan more hours on a client task than its estimate, for anyone, founders included. Only the
+  projects "PEAK NINE - Internal Work" and "PEAK NINE - Holidays / OOO" are exempt. Before you
   propose blocks, read the unplanned hours per task and keep the plan within them; when half-day
   blocks don't fit exactly, make the last block shorter. The booking tool refuses anything over.
   When replanning, count the blocks you will delete as free, and delete them before you book.
