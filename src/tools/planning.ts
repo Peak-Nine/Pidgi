@@ -16,6 +16,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { TeamleaderClient } from "../api/client.js";
+import { assertCanCreate, assertCanResize, oneAtATime } from "../planning-limit.js";
 
 const assigneeFilterSchema = z
   .array(
@@ -223,7 +224,7 @@ export function registerPlanningTools(
   // ── Create Reservation ─────────────────────────────────────────────────
   server.tool(
     "teamleader_create_reservation",
-    "Create a reservation: plan a block of time for a user (or team) against a plannable item on a specific date. This is how you schedule a project task into the Planning/capacity view, tied to the task line. Get plannable_item_id from teamleader_list_plannable_items (its source maps to the task). duration_minutes is in minutes (e.g. 480 = a full 8h day). Returns {id, type}.",
+    "Create a reservation: plan a block of time for a user (or team) against a plannable item on a specific date. This is how you schedule a project task into the Planning/capacity view, tied to the task line. Get plannable_item_id from teamleader_list_plannable_items (its source maps to the task). duration_minutes is in minutes (e.g. 480 = a full 8h day). HARD LIMIT: refused when it would plan more than the task's estimated time, or when the task has no estimate. Returns {id, type}.",
     {
       plannable_item_id: z
         .string()
@@ -243,11 +244,14 @@ export function registerPlanningTools(
         assignee: { type: params.assignee_type, id: params.assignee_id },
       };
 
-      const result = await client.request<{
-        data: { id: string; type: string };
-      }>({
-        endpoint: "reservations.create",
-        body,
+      const result = await oneAtATime(async () => {
+        await assertCanCreate(client, params.plannable_item_id, params.duration_minutes);
+        return client.request<{
+          data: { id: string; type: string };
+        }>({
+          endpoint: "reservations.create",
+          body,
+        });
       });
 
       return {
@@ -261,7 +265,7 @@ export function registerPlanningTools(
   // ── Update Reservation ─────────────────────────────────────────────────
   server.tool(
     "teamleader_update_reservation",
-    "Update an existing reservation. Only provided fields change. Provide assignee_type AND assignee_id together to reassign.",
+    "Update an existing reservation. Only provided fields change. Provide assignee_type AND assignee_id together to reassign. HARD LIMIT: a longer block is refused when it would plan more than the task's estimated time.",
     {
       id: z.string().describe("Reservation ID"),
       date: z.string().optional().describe("New date (YYYY-MM-DD)"),
@@ -288,7 +292,12 @@ export function registerPlanningTools(
         body.assignee = { type: params.assignee_type, id: params.assignee_id };
       }
 
-      await client.request<void>({ endpoint: "reservations.update", body });
+      await oneAtATime(async () => {
+        if (params.duration_minutes !== undefined) {
+          await assertCanResize(client, params.id, params.duration_minutes);
+        }
+        await client.request<void>({ endpoint: "reservations.update", body });
+      });
 
       return {
         content: [
