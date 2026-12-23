@@ -2,8 +2,11 @@
  * Hard limit: never plan more time on a task than its estimate.
  *
  * This sits in the booking tools themselves, not in a prompt, so it holds for everyone and
- * every client of this server. There is no override. If the numbers can't be read, or the
- * task has no estimate, nothing is booked.
+ * every client of this server. If the numbers can't be read, or the task has no estimate,
+ * nothing is booked.
+ *
+ * One exception: Peak Nine's own internal work and holidays (INTERNAL_PROJECTS). Those tasks have
+ * no sold hours to protect.
  */
 
 import type { TeamleaderClient } from "./api/client.js";
@@ -11,6 +14,9 @@ import type { TeamleaderClient } from "./api/client.js";
 type Client = Pick<TeamleaderClient, "request">;
 type Duration = { unit?: string; value?: number } | null | undefined;
 type Reservation = { id: string; plannable_item?: { id?: string }; duration?: Duration };
+
+/** Exact project titles in Teamleader. A renamed or similar-looking project falls under the limit. */
+const INTERNAL_PROJECTS = new Set(["peak nine - internal work", "peak nine - holidays / ooo"]);
 
 const PAGE = 100;
 const MAX_PAGES = 100;
@@ -26,7 +32,7 @@ const hours = (min: number): string => `${Math.round((min / 60) * 100) / 100}h`;
 
 function refuse(why: string): Error {
   return new Error(
-    `${OVER_LIMIT}: ${why} This limit holds for everyone and has no exception. Don't raise the estimate, use another task or split the block to get around it: tell the person how many hours are left and let them decide.`
+    `${OVER_LIMIT}: ${why} This limit holds for everyone on client work. Don't raise the estimate, use another task or split the block to get around it: tell the person how many hours are left and let them decide.`
   );
 }
 
@@ -52,12 +58,28 @@ export function oneAtATime<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** Is this task in one of our internal projects? Any doubt or failed read counts as no. */
+async function isInternal(client: Client, taskId: string | undefined): Promise<boolean> {
+  if (!taskId) return false;
+  try {
+    const task = await client.request<{ data?: { project?: { id?: string } | null } }>({ endpoint: "tasks.info", body: { id: taskId } });
+    const id = task?.data?.project?.id;
+    if (!id) return false;
+    const project = await client.request<{ data?: { title?: string } }>({ endpoint: "projects-v2/projects.info", body: { id } });
+    return INTERNAL_PROJECTS.has(String(project?.data?.title ?? "").trim().replace(/\s+/g, " ").toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 /** Throws when adding `added` minutes would put the task over its estimate. */
 async function assertRoom(client: Client, itemId: string, added: number): Promise<void> {
-  const info = await client.request<{ data?: { total_duration?: Duration; planned_duration?: Duration } }>({
+  const info = await client.request<{ data?: { source?: { type?: string; id?: string }; total_duration?: Duration; planned_duration?: Duration } }>({
     endpoint: "plannableItems.info",
     body: { id: itemId },
   });
+  const source = info?.data?.source;
+  if (source?.type === "task" && (await isInternal(client, source.id))) return;
   const total = minutesOf(info?.data?.total_duration);
   if (!total || total <= 0) throw refuse("this task has no time estimate in Teamleader, so there are no hours to book against.");
   const listed = await allReservations(client, { plannable_item_ids: [itemId] });

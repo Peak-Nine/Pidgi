@@ -4,7 +4,7 @@ import { registerPlanningTools } from "../src/tools/planning.js";
 const min = (value: number) => ({ unit: "minutes", value });
 
 /** A small Teamleader: one task, its blocks, and the real tools on top. */
-function setup(o: { total?: any; blocks?: number[]; planned?: number; failOn?: string } = {}) {
+function setup(o: { total?: any; blocks?: number[]; planned?: number; failOn?: string; project?: string } = {}) {
   const blocks = (o.blocks ?? []).map((m, i) => ({ id: `r${i}`, plannable_item: { id: "item" }, duration: min(m) }));
   const writes: any[] = [];
   const client: any = {
@@ -12,8 +12,10 @@ function setup(o: { total?: any; blocks?: number[]; planned?: number; failOn?: s
       await new Promise((r) => setTimeout(r, 1));
       if (endpoint === o.failOn) throw new Error("500 from Teamleader");
       if (endpoint === "plannableItems.info") {
-        return { data: { total_duration: "total" in o ? o.total : min(1440), planned_duration: min(o.planned ?? blocks.reduce((a, b) => a + b.duration.value, 0)) } };
+        return { data: { source: { type: "task", id: "todo" }, total_duration: "total" in o ? o.total : min(1440), planned_duration: min(o.planned ?? blocks.reduce((a, b) => a + b.duration.value, 0)) } };
       }
+      if (endpoint === "tasks.info") return { data: { project: { id: "p", type: "nextgenProject" } } };
+      if (endpoint === "projects-v2/projects.info") return { data: { title: o.project ?? "27: The Good Wave" } };
       if (endpoint === "reservations.list") {
         const { number, size } = body.page;
         return { data: blocks.slice((number - 1) * size, number * size) };
@@ -65,6 +67,21 @@ describe("task hours limit", () => {
     await expect(t.update({ id: "r0", duration_minutes: 1000 })).rejects.toThrow(/NOT BOOKED/);
     await expect(t.update({ id: "gone", duration_minutes: 60 })).rejects.toThrow(/could not be found/);
     expect(t.writes).toHaveLength(2);
+  });
+  it("lets internal work and holidays through, with or without an estimate", async () => {
+    for (const project of ["PEAK NINE - Internal Work", "PEAK NINE - Holidays / OOO"]) {
+      const t = setup({ project, total: min(0), blocks: [4800] });
+      await t.create(480);
+      await t.update({ id: "r0", duration_minutes: 5000 });
+      expect(t.writes).toHaveLength(2);
+    }
+  });
+  it("keeps the limit for look-alike names and when the project can't be read", async () => {
+    for (const o of [{ project: "Peak Nine - Internal Work for KBS" }, { project: "PEAK NINE" }, { project: "PEAK NINE - Internal Work", failOn: "projects-v2/projects.info" }, { project: "PEAK NINE - Internal Work", failOn: "tasks.info" }]) {
+      const t = setup({ ...o, total: min(0) });
+      await expect(t.create(60)).rejects.toThrow(/no time estimate/);
+      expect(t.writes).toHaveLength(0);
+    }
   });
   it("keeps working after a refusal", async () => {
     const t = setup();

@@ -224,7 +224,7 @@ export function registerPlanningTools(
   // ── Create Reservation ─────────────────────────────────────────────────
   server.tool(
     "teamleader_create_reservation",
-    "Create a reservation: plan a block of time for a user (or team) against a plannable item on a specific date. This is how you schedule a project task into the Planning/capacity view, tied to the task line. Get plannable_item_id from teamleader_list_plannable_items (its source maps to the task). duration_minutes is in minutes (e.g. 480 = a full 8h day). HARD LIMIT: refused when it would plan more than the task's estimated time, or when the task has no estimate. Returns {id, type}.",
+    "Create a reservation: plan a block of time for a user (or team) against a plannable item on a specific date. This is how you schedule a project task into the Planning/capacity view, tied to the task line. Get plannable_item_id from teamleader_list_plannable_items (its source maps to the task). duration_minutes is in minutes (e.g. 480 = a full 8h day). HARD LIMIT: refused when it would plan more than the task's estimated time, or when the task has no estimate (internal work and holidays are exempt). Returns {id, type}.",
     {
       plannable_item_id: z
         .string()
