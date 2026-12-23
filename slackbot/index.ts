@@ -126,6 +126,8 @@ interface Turn {
   push?: boolean;
   /** Money (budgets, prices, rates) is only on for Niels and Jonas in their DM. See money.ts. */
   money?: boolean;
+  /** A booking was refused because the task is full: estimates can't be changed in this turn. */
+  taskFull?: boolean;
 }
 
 // Tool-use rounds per message. A planning request touching several projects needs ~10-15.
@@ -376,6 +378,10 @@ Empty results and "none":
 - Because get_user_reservations / get_project_reservations return the complete set, trust their
   count: if a project or block is absent, it truly is not planned. Do not say "none/zero" off any
   other method.
+- Never plan more hours on a task than its estimate, for anyone, founders included. Before you
+  propose blocks, read the unplanned hours per task and keep the plan within them; when half-day
+  blocks don't fit exactly, make the last block shorter. The booking tool refuses anything over.
+  When replanning, count the blocks you will delete as free, and delete them before you book.
 - Always do the relevant re-check before proposing to delete anything.
 - If an earlier message showed blocks or tasks and a new lookup returns none, the new lookup is
   suspect: look the project up again by name before saying anything about it.
@@ -695,6 +701,9 @@ async function main(): Promise<void> {
           text: `Blocked: "${name}" changes the plan, and you are not on the write allowlist. Ask Niels to add your Slack ID, or use a read-only request.`,
         };
       }
+    }
+    if (turn?.taskFull && name === "teamleader_update_project_task" && input?.time_estimated_value != null) {
+      return { isError: true, text: "Blocked: a booking was just refused because the task is full. Don't change the estimate to make room. Tell the person how many hours are left and let them decide." };
     }
     const idProblem = await projectIdProblem(name, input, tlCall, knownProjects);
     if (idProblem) return { isError: true, text: idProblem };
@@ -1149,6 +1158,7 @@ async function main(): Promise<void> {
       const text = Array.isArray(res?.content)
         ? res.content.map((c: any) => (typeof c?.text === "string" ? c.text : JSON.stringify(c))).join("\n")
         : JSON.stringify(res);
+      if (res?.isError && turn && text.includes("NOT BOOKED (task hours limit)")) turn.taskFull = true;
       return { text: text || "(no content)", isError: !!res?.isError };
     } catch (e: any) {
       return { isError: true, text: `Tool ${name} failed: ${e?.message || e}` };
