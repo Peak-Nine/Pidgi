@@ -40,6 +40,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { gcalEnabled, gcalToolDefs, handleGcalTool } from "./gcal.js";
 import { notionEnabled, notionToolDefs, handleNotionTool } from "./notion.js";
 import { renderShell, gatherDashboardData, gatherFinanceData, dashboardLink, withoutMoney } from "./dashboard.js";
+import { projectHours } from "./hours.js";
+import { INTERNAL_BUDGET_SHARE } from "./dealwon.js";
 import { isFinanceViewer, mayDiscussMoney, isMoneyTool, stripMoneyText, redactMoney, sharedWriteProblem } from "./money.js";
 import { recordUsage, summarizeUsage } from "./usage.js";
 import { saveFormValue, loadFormValue, formsPersistent } from "./formstore.js";
@@ -47,6 +49,7 @@ import { runTaskCapture, registerTaskActions, taskCaptureEnabled, TaskDeps } fro
 import { runGtd, registerGtdActions } from "./gtd.js";
 import { parseGtd, bareNotionLink, isRecordingPage, pickRecording, listRecordings, readRecording, hasContent, pickProblem } from "./recordings.js";
 import { isSelfPlanner, checkSelfPlanning, selfPlanningLine, SELF_PLANNING_TOOLS } from "./selfplan.js";
+import { IdMemory, projectIdProblem } from "./tlids.js";
 import { parseMode, modeDef, isPushPlan, isExplicitTaskRequest, overviewText, modeInstruction, threadKey, stickyMode, setSticky, touchSticky, type ModeKey } from "./modes.js";
 import { buildPlan, savePlan, planBlocks, fallbackText, registerLaunchActions, proposeToolDef, type TlCall } from "./dealwon.js";
 import { downloadSlackFile, extractText, normalise, type SlackFileRef, type ExtractedFile } from "../tendi/files.js";
@@ -297,7 +300,9 @@ Setting up a NEW project (when asked to "set up", "spin up", "launch" or "create
 Do these in order. First present the WHOLE plan (channel name, page location, meeting times and attendees, welcome draft) and get an explicit, formal go. A plan is not a go — wait for a clear yes before you create, change, invite, post or book anything.
 1. Load it: teamleader_get_project_v2 (title, customer, start/end, external_budget) and teamleader_get_company (client name). Get the crew from the project assignees and confirm with the user who counts as "the whole team" for onboarding. Always ASK who holds which role (lead, support, design, etc.) and wait for the user to confirm before you state roles anywhere — the Teamleader assignees tell you who is involved, not what their role is. Never assume or invent a person's role.
 2. Slack channel: FIRST call find_slack_channels with the client/program name. If a matching channel already exists, propose reusing it. Either way, make sure the WHOLE crew ends up as members: resolve their Slack IDs with lookup_slack_users (from their emails), then for a NEW channel pass those IDs to create_slack_channel, and for an EXISTING channel invite them with invite_to_slack_channel. Don't assume people are already in the channel — invite them. If a call fails with a permissions error, tell the user the bot still needs the matching scope (channels:manage to invite).
-3. Notion project page. The rich project page (about the client, the proposal context, stakeholders, the deep narrative) is authored by the Cowork skills, NOT by you — do not try to write that content. Your job is to find that page and add your operational pieces to it.
+3. Notion project page: once found, add an hours table from get_project_hours (task, hours budget, who
+   is planned). Hours only, never an amount (the code refuses amounts in Notion).
+   The rich project page (about the client, the proposal context, stakeholders, the deep narrative) is authored by the Cowork skills, NOT by you — do not try to write that content. Your job is to find that page and add your operational pieces to it.
    - FIND it robustly: notion_search the client/program name, then for the likely candidates notion_get_page and check whether the page links to THIS project's Teamleader URL or project id. The matching page is the real one even if it is titled differently (e.g. "old"). Match on the Teamleader link, not just the title.
    - If you find it, REUSE it: add only the pieces below that are missing. Never create a second project page for a project that already has one.
    - If you cannot confidently identify the page, ASK the user for the link instead of creating a new one.
@@ -372,6 +377,12 @@ Empty results and "none":
   count: if a project or block is absent, it truly is not planned. Do not say "none/zero" off any
   other method.
 - Always do the relevant re-check before proposing to delete anything.
+- If an earlier message showed blocks or tasks and a new lookup returns none, the new lookup is
+  suspect: look the project up again by name before saying anything about it.
+- Never invent how Teamleader works or which buttons to click. If you don't know why something
+  failed, quote the error and say you don't know the cause.
+- A date the person or the existing planning gives for a fixed day (an offsite, a workshop) is a
+  hard date. Never move it or replace it with an assumed one; if two sources disagree, ask.
 
 Anchoring and trust (the studio's honest-over-confident rule):
 - Every reservation or capacity number you show must carry its real task name (via teamleader_get_task)
@@ -514,6 +525,19 @@ async function main(): Promise<void> {
   } as any);
   console.log("Project-reservations tool enabled.");
 
+  // Hours budget per task (the Teamleader estimate) against what is planned, and for the founders
+  // in their DM the planned cost against the internal budget (the 40% margin). See hours.ts.
+  anthropicTools.push({
+    name: "get_project_hours",
+    description:
+      "Hours check for ONE project: per task the hours budget (its estimate), hours planned and by whom, hours left, and which tasks are over; plus hours tracked on the whole project. In a founder's DM it also gives planned cost against the internal budget and the expected margin. Use it for 'are we on budget', 'how many hours are left on X', 'can we still add this', before moving or adding planning on a project, and for the hours table on a project's Notion page.",
+    input_schema: {
+      type: "object",
+      properties: { project_id: { type: "string", description: "Teamleader project id" } },
+      required: ["project_id"],
+    },
+  } as any);
+
   // User-scoped reservations across ALL projects, attributed and complete, in code.
   anthropicTools.push({
     name: "get_user_reservations",
@@ -639,6 +663,8 @@ async function main(): Promise<void> {
   // Assigned once the Bolt app is built (see below); used by the Slack admin tools.
   let slackWeb: any = null;
 
+  const knownProjects = new Set<string>(); // project IDs Teamleader has confirmed
+  const idMemory = new IdMemory();
   async function callTool(name: string, input: any, slackUserId: string, turn?: Turn): Promise<{ text: string; isError: boolean }> {
     // Modes, enforced in code: #coach never writes; #plan writes only after "push the plan".
     if (isWriteTool(name) && turn?.mode === "coach") {
@@ -670,6 +696,8 @@ async function main(): Promise<void> {
         };
       }
     }
+    const idProblem = await projectIdProblem(name, input, tlCall, knownProjects);
+    if (idProblem) return { isError: true, text: idProblem };
     if (name === "get_dashboard_link") {
       return { text: dashboardLink(!!turn?.money), isError: false };
     }
@@ -767,15 +795,61 @@ async function main(): Promise<void> {
       }
       return { text: JSON.stringify(out), isError: false };
     }
+    if (name === "get_project_hours") {
+      try {
+        const projectId = String(input?.project_id || "");
+        if (!projectId) return { isError: true, text: "get_project_hours needs project_id." };
+        const minutes = (v: any): number | null => (v == null ? null : typeof v === "number" ? v : typeof v?.value === "number" ? (/sec/i.test(v.unit || "") ? v.value / 60 : /hour/i.test(v.unit || "") ? v.value * 60 : v.value) : null);
+        const proj = (await tlCall("get_project_v2", { id: projectId }))?.data || {};
+        const revenue = Number(proj.external_budget?.amount) || Number(proj.price?.amount) || 0;
+        const users = (await tlCall("list_users", { page_size: 100 }))?.data || [];
+        const emailOf = new Map<string, string>();
+        const names = new Map<string, string>();
+        for (const u of users) if (u.email) {
+          emailOf.set(u.id, String(u.email).toLowerCase());
+          names.set(String(u.email).toLowerCase(), (u.first_name || "").trim() || u.email);
+        }
+        const items: any[] = [];
+        for (let page = 1; page <= 10; page++) {
+          const b = (await tlCall("list_plannable_items", { project_ids: [projectId], page, page_size: 100 }))?.data || [];
+          items.push(...b);
+          if (b.length < 100) break;
+        }
+        const reservations: any[] = [];
+        if (items.length) {
+          for (let page = 1; page <= 25; page++) {
+            const b = (await tlCall("list_reservations", { plannable_item_ids: items.map((i) => i.id), start_date: proj.start_date || "2025-01-01", end_date: proj.end_date || new Date(Date.now() + 400 * 86400000).toISOString().slice(0, 10), page, page_size: 100 }))?.data || [];
+            reservations.push(...b);
+            if (b.length < 100) break;
+          }
+        }
+        const tasks = await Promise.all(
+          items.map(async (it) => {
+            const sid = it.source?.id;
+            let title = it.title || it.source?.title || "";
+            if (!title && sid) {
+              try { title = (await tlCall("get_task", { id: sid }))?.data?.title || ""; } catch { /* untitled */ }
+            }
+            const planned = reservations
+              .filter((r) => r.plannable_item?.id === it.id || (sid && r.source?.id === sid))
+              .map((r) => ({ email: emailOf.get(r.assignee?.id) || null, minutes: minutes(r.duration) || 0 }));
+            return { title: title || "(task)", estimateMin: minutes(it.total_duration), planned };
+          })
+        );
+        const r = projectHours(
+          { revenue, internalBudget: Math.round(revenue * INTERNAL_BUDGET_SHARE), trackedMin: minutes(proj.time_tracked), tasks },
+          { money: !!turn?.money, names }
+        );
+        return { isError: false, text: JSON.stringify({ project: proj.title || projectId, ...r.project, warnings: r.warnings }, null, 2) };
+      } catch (e: any) {
+        return { isError: true, text: `get_project_hours failed: ${e?.message || e}` };
+      }
+    }
     if (name === "get_project_reservations") {
       try {
         const projectId = String(input.project_id || "");
         if (!projectId) return { isError: true, text: "get_project_reservations needs project_id." };
-        const tl = async (t: string, a: any): Promise<any> => {
-          const r: any = await mcp.callTool({ name: "teamleader_" + t, arguments: a || {} });
-          const txt = Array.isArray(r?.content) ? r.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("") : "";
-          try { return JSON.parse(txt); } catch { return {}; }
-        };
+        const tl = tlCall; // throws on a Teamleader error, so a failure never looks like "nothing planned"
         const proj = await tl("get_project_v2", { id: projectId });
         const projectTitle = proj?.data?.title || projectId;
         const today = new Date().toISOString().slice(0, 10);
@@ -785,7 +859,7 @@ async function main(): Promise<void> {
         const itemsR = await tl("list_plannable_items", { project_ids: [projectId], page_size: 100 });
         const itemIds = (itemsR.data || []).map((i: any) => i.id);
         if (!itemIds.length) {
-          return { isError: false, text: JSON.stringify({ project: projectTitle, project_id: projectId, count: 0, reservations: [], note: "This project has no plannable items, so no reservations are scoped to it." }) };
+          return { isError: false, text: JSON.stringify({ project: projectTitle, project_id: projectId, count: 0, reservations: [], note: "Teamleader returned 0 plannable items for this existing project. The cause is NOT known: report just that, check with get_user_reservations for the crew, and do not invent a reason or manual steps in Teamleader." }) };
         }
         const reservations: any[] = [];
         for (let page = 1; page <= 20; page++) {
@@ -825,11 +899,7 @@ async function main(): Promise<void> {
     }
     if (name === "get_user_reservations") {
       try {
-        const tl = async (t: string, a: any): Promise<any> => {
-          const r: any = await mcp.callTool({ name: "teamleader_" + t, arguments: a || {} });
-          const txt = Array.isArray(r?.content) ? r.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("") : "";
-          try { return JSON.parse(txt); } catch { return {}; }
-        };
+        const tl = tlCall; // throws on a Teamleader error, so a failure never looks like "nothing planned"
         // Resolve the user (by id, or by name/email query).
         const usersR = await tl("list_users", { page_size: 100 });
         const users = usersR.data || [];
@@ -1136,6 +1206,8 @@ async function main(): Promise<void> {
       });
     }
 
+    const idLine = idMemory.line(convoKey);
+    if (idLine) system.push({ type: "text", text: idLine });
     const modeLine = mode ? modeInstruction(mode.key, mode.push) : "";
     if (modeLine) system.push({ type: "text", text: modeLine });
     system.push({
@@ -1184,6 +1256,7 @@ async function main(): Promise<void> {
             }
             if (!out.isError && isWriteTool(block.name)) writes.push(block.name);
             if (!turn.money) out = { ...out, text: stripMoneyText(out.text) };
+            if (!out.isError) idMemory.note(convoKey, block.name, out.text);
             toolResults.push({
               type: "tool_result",
               tool_use_id: block.id,
