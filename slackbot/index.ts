@@ -49,6 +49,7 @@ import { runTaskCapture, registerTaskActions, taskCaptureEnabled, TaskDeps } fro
 import { runGtd, registerGtdActions } from "./gtd.js";
 import { parseGtd, bareNotionLink, isRecordingPage, pickRecording, listRecordings, readRecording, hasContent, pickProblem } from "./recordings.js";
 import { isSelfPlanner, checkSelfPlanning, selfPlanningLine, SELF_PLANNING_TOOLS } from "./selfplan.js";
+import { IdMemory, projectIdProblem } from "./tlids.js";
 import { parseMode, modeDef, isPushPlan, isExplicitTaskRequest, overviewText, modeInstruction, threadKey, stickyMode, setSticky, touchSticky, type ModeKey } from "./modes.js";
 import { buildPlan, savePlan, planBlocks, fallbackText, registerLaunchActions, proposeToolDef, type TlCall } from "./dealwon.js";
 import { downloadSlackFile, extractText, normalise, type SlackFileRef, type ExtractedFile } from "../tendi/files.js";
@@ -376,6 +377,12 @@ Empty results and "none":
   count: if a project or block is absent, it truly is not planned. Do not say "none/zero" off any
   other method.
 - Always do the relevant re-check before proposing to delete anything.
+- If an earlier message showed blocks or tasks and a new lookup returns none, the new lookup is
+  suspect: look the project up again by name before saying anything about it.
+- Never invent how Teamleader works or which buttons to click. If you don't know why something
+  failed, quote the error and say you don't know the cause.
+- A date the person or the existing planning gives for a fixed day (an offsite, a workshop) is a
+  hard date. Never move it or replace it with an assumed one; if two sources disagree, ask.
 
 Anchoring and trust (the studio's honest-over-confident rule):
 - Every reservation or capacity number you show must carry its real task name (via teamleader_get_task)
@@ -656,6 +663,8 @@ async function main(): Promise<void> {
   // Assigned once the Bolt app is built (see below); used by the Slack admin tools.
   let slackWeb: any = null;
 
+  const knownProjects = new Set<string>(); // project IDs Teamleader has confirmed
+  const idMemory = new IdMemory();
   async function callTool(name: string, input: any, slackUserId: string, turn?: Turn): Promise<{ text: string; isError: boolean }> {
     // Modes, enforced in code: #coach never writes; #plan writes only after "push the plan".
     if (isWriteTool(name) && turn?.mode === "coach") {
@@ -687,6 +696,8 @@ async function main(): Promise<void> {
         };
       }
     }
+    const idProblem = await projectIdProblem(name, input, tlCall, knownProjects);
+    if (idProblem) return { isError: true, text: idProblem };
     if (name === "get_dashboard_link") {
       return { text: dashboardLink(!!turn?.money), isError: false };
     }
@@ -838,11 +849,7 @@ async function main(): Promise<void> {
       try {
         const projectId = String(input.project_id || "");
         if (!projectId) return { isError: true, text: "get_project_reservations needs project_id." };
-        const tl = async (t: string, a: any): Promise<any> => {
-          const r: any = await mcp.callTool({ name: "teamleader_" + t, arguments: a || {} });
-          const txt = Array.isArray(r?.content) ? r.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("") : "";
-          try { return JSON.parse(txt); } catch { return {}; }
-        };
+        const tl = tlCall; // throws on a Teamleader error, so a failure never looks like "nothing planned"
         const proj = await tl("get_project_v2", { id: projectId });
         const projectTitle = proj?.data?.title || projectId;
         const today = new Date().toISOString().slice(0, 10);
@@ -852,7 +859,7 @@ async function main(): Promise<void> {
         const itemsR = await tl("list_plannable_items", { project_ids: [projectId], page_size: 100 });
         const itemIds = (itemsR.data || []).map((i: any) => i.id);
         if (!itemIds.length) {
-          return { isError: false, text: JSON.stringify({ project: projectTitle, project_id: projectId, count: 0, reservations: [], note: "This project has no plannable items, so no reservations are scoped to it." }) };
+          return { isError: false, text: JSON.stringify({ project: projectTitle, project_id: projectId, count: 0, reservations: [], note: "Teamleader returned 0 plannable items for this existing project. The cause is NOT known: report just that, check with get_user_reservations for the crew, and do not invent a reason or manual steps in Teamleader." }) };
         }
         const reservations: any[] = [];
         for (let page = 1; page <= 20; page++) {
@@ -892,11 +899,7 @@ async function main(): Promise<void> {
     }
     if (name === "get_user_reservations") {
       try {
-        const tl = async (t: string, a: any): Promise<any> => {
-          const r: any = await mcp.callTool({ name: "teamleader_" + t, arguments: a || {} });
-          const txt = Array.isArray(r?.content) ? r.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("") : "";
-          try { return JSON.parse(txt); } catch { return {}; }
-        };
+        const tl = tlCall; // throws on a Teamleader error, so a failure never looks like "nothing planned"
         // Resolve the user (by id, or by name/email query).
         const usersR = await tl("list_users", { page_size: 100 });
         const users = usersR.data || [];
@@ -1203,6 +1206,8 @@ async function main(): Promise<void> {
       });
     }
 
+    const idLine = idMemory.line(convoKey);
+    if (idLine) system.push({ type: "text", text: idLine });
     const modeLine = mode ? modeInstruction(mode.key, mode.push) : "";
     if (modeLine) system.push({ type: "text", text: modeLine });
     system.push({
@@ -1251,6 +1256,7 @@ async function main(): Promise<void> {
             }
             if (!out.isError && isWriteTool(block.name)) writes.push(block.name);
             if (!turn.money) out = { ...out, text: stripMoneyText(out.text) };
+            if (!out.isError) idMemory.note(convoKey, block.name, out.text);
             toolResults.push({
               type: "tool_result",
               tool_use_id: block.id,
